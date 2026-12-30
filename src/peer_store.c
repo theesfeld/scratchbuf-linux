@@ -1542,6 +1542,26 @@ static int compare_candidates(const void *a, const void *b) {
     return strcmp(ca->endpoint, cb->endpoint);
 }
 
+static bool is_ignored_interface(const char *name) {
+    static const char *const PREFIXES[] = {
+        "ipv6leakintrf", "docker", "br-", "veth", "virbr",
+        "cni", "podman", "kube", "proton", "mullvad", "nordlynx"
+    };
+    assert(PREFIXES[0] != NULL);
+    assert(sizeof(PREFIXES) / sizeof(PREFIXES[0]) == 11U);
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    const size_t count = sizeof(PREFIXES) / sizeof(PREFIXES[0]);
+    for (size_t i = 0U; i < count; ++i) {
+        const size_t plen = strlen(PREFIXES[i]);
+        if (strncmp(name, PREFIXES[i], plen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool extract_ifaddr_candidate(
     const struct ifaddrs *cur,
     uint16_t port,
@@ -1552,7 +1572,8 @@ static bool extract_ifaddr_candidate(
 
     if (cur->ifa_addr == NULL
         || (cur->ifa_flags & IFF_UP) == 0U
-        || (cur->ifa_flags & IFF_LOOPBACK) != 0U) {
+        || (cur->ifa_flags & IFF_LOOPBACK) != 0U
+        || is_ignored_interface(cur->ifa_name)) {
         return false;
     }
     const int fam = cur->ifa_addr->sa_family;
@@ -1563,6 +1584,9 @@ static bool extract_ifaddr_candidate(
         struct sockaddr_in sin;
         memcpy(&sin, cur->ifa_addr, sizeof(sin));
         prio = classify_ipv4(&sin.sin_addr);
+        if (prio == 1U && (cur->ifa_flags & IFF_POINTOPOINT) != 0U) {
+            prio = 5U;
+        }
         if (prio == 0U || inet_ntop(AF_INET, &sin.sin_addr, ip_buf, sizeof(ip_buf)) == NULL) {
             return false;
         }
