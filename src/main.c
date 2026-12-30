@@ -63,8 +63,9 @@ int main(int argc, char **argv) {
 
     const int rc = scratch_cli_execute(&opts, &paths, &cfg);
     if (rc == SCRATCH_CLI_RC_LAUNCH_GUI) {
+        const bool explicit_open = (opts.cmd == SCRATCH_CMD_SHOW || opts.cmd == SCRATCH_CMD_TOGGLE);
         const scratch_ui_launch_opts_t ui_opts = {
-            .start_hidden = opts.daemon || cfg.window_start_hidden,
+            .start_hidden = opts.daemon || (!explicit_open && cfg.window_start_hidden),
             .open_settings = false,
             .open_pair_dialog = false,
             .verbose = opts.verbose,

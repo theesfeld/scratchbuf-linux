@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(scratchbuf
-    VERSION 1.1.0
+    VERSION 1.1.1
     DESCRIPTION "Persistent Emacs *scratch* buffer for Linux with inline math, Markdown, Org-mode, and P2P sync"
     LANGUAGES C
 )

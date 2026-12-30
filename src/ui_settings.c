@@ -1587,7 +1587,7 @@ void scratch_ui_present_about(GtkWindow *parent) {
     assert(dlg != NULL);
     adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dlg), "*scratch*");
     adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dlg), "net.theesfeld.scratchbuf");
-    adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dlg), "1.1.0");
+    adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dlg), "1.1.1");
     adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dlg), "TJ Theesfeld");
     adw_about_dialog_set_copyright(
         ADW_ABOUT_DIALOG(dlg),

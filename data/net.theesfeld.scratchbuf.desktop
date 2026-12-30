@@ -4,7 +4,7 @@ Type=Application
 Name=Scratchbuf
 GenericName=Scratch Buffer
 Comment=Persistent Emacs *scratch* buffer with inline math, Markdown, Org-mode, and P2P sync
-Exec=scratch
+Exec=scratch show
 Icon=net.theesfeld.scratchbuf
 Terminal=false
 StartupNotify=true
@@ -16,4 +16,4 @@ Actions=Toggle;
 
 [Desktop Action Toggle]
 Name=Toggle Scratch Buffer
-Exec=scratch --toggle
+Exec=scratch toggle

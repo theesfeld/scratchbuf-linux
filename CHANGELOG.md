@@ -5,6 +5,13 @@ All notable changes to `scratchbuf-linux` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- Desktop launcher (`net.theesfeld.scratchbuf.desktop`) now runs `Exec=scratch show` (and `Exec=scratch toggle` for the Toggle action) so desktop app launchers whose `stdout` is redirected to `journald` or `/dev/null` always open the GUI window instead of triggering bare-`scratch` stdout auto-piping.
+- Bare `scratch` auto-piping (`src/cli.c`) now triggers only when `stdout`/`stdin` is an actual FIFO pipe or regular file (`S_ISFIFO`/`S_ISREG`), not a socket (`journald`) or `/dev/null`.
+- Explicit `scratch show` and `scratch toggle` invocations (`src/main.c`) now always present the window visibly even when `[window] start_hidden = true` is configured for background daemon autostart.
+
 ## [1.1.0] - 2026-12-30
 
 ### Added

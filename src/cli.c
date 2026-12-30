@@ -29,12 +29,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
 /** Application semantic version string. */
-#define SCRATCH_CLI_VERSION "1.1.0"
+#define SCRATCH_CLI_VERSION "1.1.1"
 
 /** Maximum CLI argument count accepted by parser. */
 #define SCRATCH_CLI_MAX_ARGS 256
@@ -2124,6 +2125,15 @@ static int cli_cmd_emacs_inject(
 
 /* ============================== Top-Level Dispatcher ============================== */
 
+static bool cli_fd_is_pipe_or_file(int fd) {
+    assert(fd >= 0);
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return false;
+    }
+    return S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode);
+}
+
 static int cli_dispatch_command(
     const scratch_cli_opts_t *opts,
     const scratch_xdg_paths_t *paths,
@@ -2139,10 +2149,10 @@ static int cli_dispatch_command(
             if (opts->daemon) {
                 return SCRATCH_CLI_RC_LAUNCH_GUI;
             }
-            if (isatty(STDOUT_FILENO) == 0) {
+            if (isatty(STDOUT_FILENO) == 0 && cli_fd_is_pipe_or_file(STDOUT_FILENO)) {
                 return cli_cmd_print(paths, cfg);
             }
-            if (isatty(STDIN_FILENO) == 0) {
+            if (isatty(STDIN_FILENO) == 0 && cli_fd_is_pipe_or_file(STDIN_FILENO)) {
                 return cli_cmd_capture(opts, paths, cfg, false);
             }
             return cli_cmd_window_ipc(opts, paths, IPC_OP_TOGGLE, true);
