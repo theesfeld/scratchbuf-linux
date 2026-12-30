@@ -23,7 +23,7 @@ pkgbase = scratchbuf
 	conflicts = scratchbuf-git
 	source = scratchbuf-1.1.0.tar.gz::https://github.com/theesfeld/scratchbuf-linux/archive/refs/tags/v1.1.0.tar.gz
 	source = scratchbuf-core-2.1.0.tar.gz::https://github.com/theesfeld/scratchbuf-ios/archive/refs/tags/v2.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 7a13096fe90986c21f6210a82d799b47f291438e5179be0b6a9e21cad8bf37f9
 	sha256sums = 5e5d8da6b5bef4eaf0ab21f8a176f46ce0103b91c5ec5c8bb23521c366065af8
 
 pkgname = scratchbuf
