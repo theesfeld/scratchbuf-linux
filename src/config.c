@@ -27,7 +27,8 @@ typedef enum {
     SECTION_WINDOW = 2,
     SECTION_EDITOR = 3,
     SECTION_HOTKEY = 4,
-    SECTION_SYNC = 5
+    SECTION_SYNC = 5,
+    SECTION_EMACS = 6
 } ini_section_t;
 
 static void set_error(scratch_config_error_t *err, size_t line, const char *msg) {
@@ -125,6 +126,9 @@ void scratch_config_init_defaults(scratch_config_t *cfg) {
     cfg->sync_mdns_enabled = true;
     cfg->sync_bluetooth_enabled = false;
     cfg->sync_auto_sync_secs = 30;
+
+    cfg->emacs_inject_scratch = false;
+    cfg->emacs_socket_name[0] = '\0';
 }
 
 static bool parse_bool_strict(const char *val, bool *out) {
@@ -485,6 +489,70 @@ static scratch_cfg_status_t apply_sync_key(
     return SCRATCH_CFG_ERR_UNKNOWN_KEY;
 }
 
+bool scratch_config_is_valid_emacs_socket(const char *val) {
+    assert(SCRATCH_CONFIG_STR_MAX > 1U);
+    if (val == NULL) {
+        return false;
+    }
+    assert(val != NULL);
+    if (val[0] == '\0') {
+        return true;
+    }
+    const size_t len = strnlen(val, SCRATCH_CONFIG_STR_MAX);
+    if (len >= SCRATCH_CONFIG_STR_MAX || val[0] == '-') {
+        return false;
+    }
+    if (strstr(val, "..") != NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < len; ++i) {
+        const unsigned char c = (unsigned char)val[i];
+        const bool ok = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '.' || c == '_' || c == '/'
+            || c == '@' || c == ':' || c == '-';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static scratch_cfg_status_t apply_emacs_key(
+    scratch_config_t *cfg,
+    const char *key,
+    const char *val,
+    size_t line,
+    scratch_config_error_t *err
+) {
+    assert(cfg != NULL);
+    assert(key != NULL);
+    assert(val != NULL);
+
+    if (strcmp(key, "inject_scratch") == 0) {
+        if (!parse_bool_strict(val, &cfg->emacs_inject_scratch)) {
+            set_error(err, line, "invalid [emacs].inject_scratch (expected true|false)");
+            return SCRATCH_CFG_ERR_BAD_VALUE;
+        }
+        return SCRATCH_CFG_OK;
+    }
+    if (strcmp(key, "socket_name") == 0) {
+        if (!scratch_config_is_valid_emacs_socket(val)) {
+            set_error(err, line, "invalid [emacs].socket_name (allowed: [A-Za-z0-9._/@:-], no leading '-' or '..')");
+            return SCRATCH_CFG_ERR_BAD_VALUE;
+        }
+        const size_t len = strnlen(val, sizeof(cfg->emacs_socket_name) - 1U);
+        if (len > 0U) {
+            memcpy(cfg->emacs_socket_name, val, len);
+        }
+        cfg->emacs_socket_name[len] = '\0';
+        return SCRATCH_CFG_OK;
+    }
+    set_error(err, line, "unknown key in [emacs]");
+    return SCRATCH_CFG_ERR_UNKNOWN_KEY;
+}
+
 static scratch_cfg_status_t dispatch_key(
     scratch_config_t *cfg,
     ini_section_t sec,
@@ -508,6 +576,8 @@ static scratch_cfg_status_t dispatch_key(
         return apply_hotkey_key(cfg, key, val, line, err);
     case SECTION_SYNC:
         return apply_sync_key(cfg, key, val, line, err);
+    case SECTION_EMACS:
+        return apply_emacs_key(cfg, key, val, line, err);
     case SECTION_NONE:
     default:
         set_error(err, line, "key-value pair outside of any [section]");
@@ -566,6 +636,8 @@ static scratch_cfg_status_t parse_section_header(
         *sec_out = SECTION_HOTKEY;
     } else if (strcmp(name, "sync") == 0) {
         *sec_out = SECTION_SYNC;
+    } else if (strcmp(name, "emacs") == 0) {
+        *sec_out = SECTION_EMACS;
     } else {
         set_error(err, line, "unknown [section]");
         return SCRATCH_CFG_ERR_UNKNOWN_SECTION;
@@ -760,11 +832,13 @@ scratch_cfg_status_t scratch_config_apply_env(
         {"SCRATCHBUF_SYNC_LISTEN_PORT", SECTION_SYNC, "listen_port"},
         {"SCRATCHBUF_SYNC_MDNS_ENABLED", SECTION_SYNC, "mdns_enabled"},
         {"SCRATCHBUF_SYNC_BLUETOOTH_ENABLED", SECTION_SYNC, "bluetooth_enabled"},
-        {"SCRATCHBUF_SYNC_AUTO_SYNC_SECS", SECTION_SYNC, "auto_sync_secs"}
+        {"SCRATCHBUF_SYNC_AUTO_SYNC_SECS", SECTION_SYNC, "auto_sync_secs"},
+        {"SCRATCHBUF_EMACS_INJECT_SCRATCH", SECTION_EMACS, "inject_scratch"},
+        {"SCRATCHBUF_EMACS_SOCKET_NAME", SECTION_EMACS, "socket_name"}
     };
 
     const size_t spec_count = sizeof(specs) / sizeof(specs[0]);
-    assert(spec_count == 25U);
+    assert(spec_count == 27U);
 
     for (size_t i = 0U; i < spec_count; ++i) {
         const char *val = getenv(specs[i].env_var);
@@ -928,7 +1002,8 @@ static int format_ini_editor_sync(const scratch_config_t *cfg, char *out, size_t
         "smart_typing = %s\ndaily_date_divider = %s\nprepend_captures = %s\nclean_tracking_links = %s\n\n"
         "[hotkey]\naccelerator = %s\n\n"
         "[sync]\nenabled = %s\ndevice_name = %s\nlisten_port = %u\n"
-        "mdns_enabled = %s\nbluetooth_enabled = %s\nauto_sync_secs = %d\n",
+        "mdns_enabled = %s\nbluetooth_enabled = %s\nauto_sync_secs = %d\n\n"
+        "[emacs]\ninject_scratch = %s\nsocket_name = %s\n",
         scratch_format_mode_name(cfg->editor_format_mode),
         cfg->editor_inline_math ? "true" : "false",
         cfg->editor_heading_folding ? "true" : "false",
@@ -942,7 +1017,9 @@ static int format_ini_editor_sync(const scratch_config_t *cfg, char *out, size_t
         (unsigned int)cfg->sync_listen_port,
         cfg->sync_mdns_enabled ? "true" : "false",
         cfg->sync_bluetooth_enabled ? "true" : "false",
-        cfg->sync_auto_sync_secs
+        cfg->sync_auto_sync_secs,
+        cfg->emacs_inject_scratch ? "true" : "false",
+        cfg->emacs_socket_name
     );
     return (n < 0 || (size_t)n >= cap) ? -1 : n;
 }

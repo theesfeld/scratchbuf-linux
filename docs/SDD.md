@@ -1,7 +1,7 @@
 # Software Design Description (SDD) — `scratchbuf-linux`
 
 - **Document ID**: `SBL-SDD-001`
-- **Version**: `1.0.0`
+- **Version**: `1.1.0`
 - **Standard**: NASA NPR 7150.2 & NASA/JPL Power of 10
 - **License**: `LicenseRef-MITNC-1.0`
 
@@ -9,7 +9,7 @@
 
 ## 1. System Architecture
 
-`scratchbuf-linux` separates deterministic, UI-independent foundation code (`scratch_foundation`) from the GTK4/libadwaita presentation, IPC, and ScratchSync runtime (`scratch`), linking the shared Rust static libraries from `SCRATCHBUF_CORE_DIR`.
+`scratchbuf-linux` separates deterministic, UI-independent foundation code (`scratch_foundation`) from the GTK4/libadwaita presentation, IPC, optional Emacs bridge, and ScratchSync runtime (`scratch`), linking the shared Rust static libraries from `SCRATCHBUF_CORE_DIR`.
 
 ```text
 +----------------------------------------------------------------------+
@@ -22,7 +22,13 @@
       |  - config.c (Strict INI)|   |   (math, MD/Org, folds)      |
       |  - themes.c (WCAG CSS)  |   | - libscratchbuf_sync.a       |
       +-------------------------+   |   (Noise_IK / snow 0.10.3)   |
-                                    +------------------------------+
+                   |                +------------------------------+
+      +------------v------------+
+      |   scratch_core_io       |
+      |  - storage.c / ipc.c    |
+      |  - core_bridge.c        |
+      |  - emacs_bridge.c (opt) |
+      +-------------------------+
 ```
 
 ## 2. Verified Governing Standards & Dependency Versions
@@ -37,8 +43,9 @@ Verified locally via `pkg-config` and upstream specifications before coding (Dir
 | libadwaita | `libadwaita-1` `1.10.0` |
 | GIO / GLib | `gio-2.0` `2.90.3` |
 | Avahi mDNS Client | `avahi-client` `0.9-rc5` |
-| ScratchSync Crypto | `snow` `0.10.3` (Noise_IKpsk2 / Noise_IK) |
+| ScratchSync Crypto | `snow` `0.10.3` (Noise_XXpsk3 / Noise_IKpsk2) |
 | Desktop & Directory Specs | XDG Base Directory Specification, Freedesktop Desktop Entry 1.5, FHS 3.0, `man-pages(7)` |
+| Linux Packaging | Arch Linux PKGBUILD / `.SRCINFO` specification (`makepkg`) |
 | Accessibility | WCAG 2.2 AA/AAA relative luminance contrast formula |
 
 ## 3. Module Design & Static Bounds
@@ -71,6 +78,7 @@ Verified locally via `pkg-config` and upstream specifications before coding (Dir
   - `[editor]`: `format_mode` in `{none, markdown, org}`, `inline_math`, `heading_folding`, `smart_typing`, `daily_date_divider`, `prepend_captures`, `clean_tracking_links` bools.
   - `[hotkey]`: `accelerator` printable non-empty string.
   - `[sync]`: `enabled` bool, `device_name` non-empty string (hostname default), `listen_port` `0` or `1024..65535`, `mdns_enabled` bool, `bluetooth_enabled` bool, `auto_sync_secs` in `5..3600`.
+  - `[emacs]`: `inject_scratch` bool (default `false`), `socket_name` optional validated server socket identifier (empty uses Emacs default server socket).
 
 ### 3.3 `src/themes.h` / `src/themes.c`
 
@@ -78,6 +86,14 @@ Verified locally via `pkg-config` and upstream specifications before coding (Dir
 - **Bounds**:
   - `SCRATCH_THEME_CSS_MAX = 8192U`
   - Fixed-size hex (`char[8]`) and `rgba()` (`char[32]`) token buffers in `scratch_palette_t` (zero dynamic memory allocation).
+
+### 3.4 `src/emacs_bridge.h` / `src/emacs_bridge.c`
+
+- **Responsibility**: Opt-in mirror of the persisted scratch buffer file into a running Emacs daemon's `*scratch*` buffer (`REQ-EMACS-001`), invoked on save when `[emacs].inject_scratch = true` or explicitly via `scratch emacs-inject`.
+- **Security & Safety Invariants**:
+  - Uses direct `fork(2)` + `execvp(3)` targeting `emacsclient` (never `system()` or `popen()`), passing optional `-s <socket_name>` when configured.
+  - Constructs a fixed, static Emacs Lisp form using `(insert-file-contents "<escaped-path>")` where only the escaped absolute path to the persisted scratch buffer is passed; arbitrary buffer contents are **never** interpolated into or evaluated as Emacs Lisp.
+  - Rejects control characters or invalid paths before spawning, and enforces a bounded wait loop so an unresponsive Emacs server cannot hang the caller or GUI thread.
 
 ## 4. Packaging & Installation Layout
 
@@ -91,3 +107,5 @@ All installed artifacts respect `$(DESTDIR)$(PREFIX)` (default `PREFIX=~/.local`
 - `share/scratchbuf/config.ini.example`
 - `share/doc/scratchbuf/{README.md,LICENSE,CHANGELOG.md}`
 - `lib/systemd/user/scratchbuf.service`
+
+Arch Linux AUR packaging (`packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO`) builds against the tagged `scratchbuf-linux` release tarball and the pinned `scratchbuf-ios` `v2.1.0` Rust core tarball, runs `ctest` and `groff -ww -z -man` in `check()`, stages via `DESTDIR="${pkgdir}" cmake --install build`, and installs `LICENSE` to `/usr/share/licenses/scratchbuf/LICENSE`.

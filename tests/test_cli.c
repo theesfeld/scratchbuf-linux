@@ -174,7 +174,11 @@ static void test_cli_parse_subcommands(void) {
     CHECK(scratch_cli_parse(3, argv_status, &opts, err, sizeof(err)));
     CHECK(opts.cmd == SCRATCH_CMD_STATUS);
     CHECK(opts.json_output);
-    assert(opts.json_output);
+
+    char *argv_emacs[] = { "scratch", "emacs-inject" };
+    CHECK(scratch_cli_parse(2, argv_emacs, &opts, err, sizeof(err)));
+    CHECK(opts.cmd == SCRATCH_CMD_EMACS_INJECT);
+    assert(opts.cmd == SCRATCH_CMD_EMACS_INJECT);
 }
 
 static void test_cli_parse_error_cases(void) {
@@ -239,11 +243,12 @@ static void test_cli_execute_basic(const char *root, const scratch_xdg_paths_t *
     CHECK(run_execute_capture_stdout(root, &opts, NULL, NULL, out, sizeof(out), &out_len) == 0);
     CHECK(strstr(out, "USAGE:") != NULL);
     CHECK(strstr(out, "--init-config") != NULL);
+    CHECK(strstr(out, "emacs-inject") != NULL);
 
     char *av_ver[] = { "scratch", "-V" };
     CHECK(scratch_cli_parse(2, av_ver, &opts, err, sizeof(err)));
     CHECK(run_execute_capture_stdout(root, &opts, NULL, NULL, out, sizeof(out), &out_len) == 0);
-    CHECK(strcmp(out, "scratch 1.0.0 (MITNC-1.0)\n") == 0);
+    CHECK(strcmp(out, "scratch 1.1.0 (MITNC-1.0)\n") == 0);
 
     char *av_init[] = { "scratch", "--init-config" };
     CHECK(scratch_cli_parse(2, av_init, &opts, err, sizeof(err)));
@@ -312,10 +317,11 @@ static void test_cli_execute_buffer_and_sync(
     char *av_status_json[] = { "scratch", "status", "--json" };
     CHECK(scratch_cli_parse(3, av_status_json, &opts, err, sizeof(err)));
     CHECK(run_execute_capture_stdout(root, &opts, paths, cfg, out, sizeof(out), &out_len) == 0);
-    CHECK(strstr(out, "\"version\":\"1.0.0\"") != NULL);
+    CHECK(strstr(out, "\"version\":\"1.1.0\"") != NULL);
     CHECK(strstr(out, "\"daemon_running\":false") != NULL);
     CHECK(strstr(out, "\"peer_count\":0") != NULL);
     CHECK(strstr(out, "\"format_mode\":\"markdown\"") != NULL);
+    CHECK(strstr(out, "\"emacs_inject_scratch\":false") != NULL);
 }
 
 int main(void) {

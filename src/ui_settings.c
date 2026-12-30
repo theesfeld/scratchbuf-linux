@@ -10,6 +10,7 @@
 
 #include "ui_settings.h"
 
+#include "emacs_bridge.h"
 #include "scratchbuf_sync.h"
 #include "storage.h"
 
@@ -58,6 +59,8 @@ struct scratch_settings_view {
     GtkWidget *prepend_switch;
     GtkWidget *links_switch;
     GtkWidget *hotkey_row;
+    GtkWidget *emacs_inject_switch;
+    GtkWidget *emacs_socket_entry;
 
     /* Peer Sync widgets */
     GtkWidget *sync_enable_switch;
@@ -172,6 +175,12 @@ static void update_conditional_sensitivity(scratch_settings_view_t *v) {
             (v->cfg.theme_preset != SCRATCH_THEME_DAYLIGHT) ? TRUE : FALSE
         );
     }
+    if (v->emacs_socket_entry != NULL) {
+        gtk_widget_set_sensitive(
+            v->emacs_socket_entry,
+            v->cfg.emacs_inject_scratch ? TRUE : FALSE
+        );
+    }
 }
 
 /* =========================== Appearance & Behavior Callbacks =========================== */
@@ -242,9 +251,61 @@ static void on_behavior_changed(GObject *obj, GParamSpec *pspec, gpointer user_d
     v->cfg.editor_daily_date_divider = (adw_switch_row_get_active(ADW_SWITCH_ROW(v->date_switch)) != FALSE);
     v->cfg.editor_prepend_captures = (adw_switch_row_get_active(ADW_SWITCH_ROW(v->prepend_switch)) != FALSE);
     v->cfg.editor_clean_tracking_links = (adw_switch_row_get_active(ADW_SWITCH_ROW(v->links_switch)) != FALSE);
+    if (v->emacs_inject_switch != NULL) {
+        v->cfg.emacs_inject_scratch = (adw_switch_row_get_active(ADW_SWITCH_ROW(v->emacs_inject_switch)) != FALSE);
+    }
 
     update_conditional_sensitivity(v);
     persist_and_notify(v);
+}
+
+static void on_emacs_socket_applied(AdwEntryRow *row, gpointer user_data) {
+    scratch_settings_view_t *v = (scratch_settings_view_t *)user_data;
+    assert(v != NULL);
+    assert(row != NULL);
+
+    const char *txt = gtk_editable_get_text(GTK_EDITABLE(row));
+    const char *val = (txt != NULL) ? txt : "";
+    if (!scratch_config_is_valid_emacs_socket(val)) {
+        emit_toast(&v->cbs, "Invalid Emacs socket name (no leading '-', '..', or spaces)");
+        gtk_editable_set_text(GTK_EDITABLE(row), v->cfg.emacs_socket_name);
+        return;
+    }
+    (void)snprintf(v->cfg.emacs_socket_name, sizeof(v->cfg.emacs_socket_name), "%s", val);
+    persist_and_notify(v);
+    emit_toast(&v->cbs, val[0] != '\0' ? "Emacs server socket saved" : "Using default Emacs server socket");
+}
+
+static void on_emacs_test_inject_clicked(GtkButton *btn, gpointer user_data) {
+    (void)btn;
+    scratch_settings_view_t *v = (scratch_settings_view_t *)user_data;
+    assert(v != NULL);
+    assert(v->dialog != NULL);
+
+    const char *sock = v->cfg.emacs_socket_name;
+    if (v->emacs_socket_entry != NULL) {
+        const char *entry_txt = gtk_editable_get_text(GTK_EDITABLE(v->emacs_socket_entry));
+        if (entry_txt != NULL) {
+            if (!scratch_config_is_valid_emacs_socket(entry_txt)) {
+                emit_toast(&v->cbs, "Invalid Emacs socket name (no leading '-', '..', or spaces)");
+                return;
+            }
+            sock = entry_txt;
+        }
+    }
+
+    char buf_path[SCRATCH_PATH_MAX];
+    const char *ext = scratch_format_mode_extension(v->cfg.editor_format_mode);
+    if (scratch_xdg_buffer_path(&v->paths, ext, buf_path, sizeof(buf_path)) != SCRATCH_XDG_OK) {
+        emit_toast(&v->cbs, "Invalid Emacs socket name or buffer path");
+        return;
+    }
+    const scratch_emacs_status_t st = scratch_emacs_inject_sync(
+        buf_path,
+        sock,
+        SCRATCH_EMACS_DEFAULT_TIMEOUT_MS
+    );
+    emit_toast(&v->cbs, scratch_emacs_status_message(st));
 }
 
 static void on_configure_hotkey_clicked(GtkButton *btn, gpointer user_data) {
@@ -586,6 +647,7 @@ static GtkWidget *make_peer_row(scratch_settings_view_t *v, const scratch_peer_r
 
     const char *disp_name = (peer->name[0] != '\0') ? peer->name : "Unnamed Peer";
     GtkWidget *row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), disp_name);
 
     char sub[256];
@@ -632,6 +694,7 @@ static void rebuild_peers_group(scratch_settings_view_t *v) {
 
     if (count == 0U) {
         GtkWidget *empty = adw_action_row_new();
+        adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(empty), FALSE);
         adw_preferences_row_set_title(ADW_PREFERENCES_ROW(empty), "No paired devices");
         adw_action_row_set_subtitle(ADW_ACTION_ROW(empty), "Use Show QR Code or Pair via URI above to connect another device.");
         adw_preferences_group_add(ADW_PREFERENCES_GROUP(v->peers_group), empty);
@@ -805,6 +868,7 @@ static GtkWidget *make_combo_row(const char *title, const char *const *items, gu
     assert(items != NULL);
 
     GtkWidget *row = adw_combo_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     GtkStringList *list = gtk_string_list_new(items);
     adw_combo_row_set_model(ADW_COMBO_ROW(row), G_LIST_MODEL(list));
@@ -818,11 +882,41 @@ static GtkWidget *make_switch_row(const char *title, const char *subtitle, bool 
     assert(title[0] != '\0');
 
     GtkWidget *row = adw_switch_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
     if (subtitle != NULL) {
         adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
     }
     adw_switch_row_set_active(ADW_SWITCH_ROW(row), active ? TRUE : FALSE);
+    return row;
+}
+
+static GtkWidget *make_action_row(const char *title, const char *subtitle) {
+    assert(title != NULL);
+    assert(title[0] != '\0' || subtitle == NULL);
+
+    GtkWidget *row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    if (title[0] != '\0') {
+        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    }
+    if (subtitle != NULL) {
+        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle);
+    }
+    return row;
+}
+
+static GtkWidget *make_entry_row(const char *title, const char *initial_text, bool show_apply) {
+    assert(title != NULL);
+    assert(title[0] != '\0');
+
+    GtkWidget *row = adw_entry_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title);
+    if (initial_text != NULL) {
+        gtk_editable_set_text(GTK_EDITABLE(row), initial_text);
+    }
+    adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(row), show_apply ? TRUE : FALSE);
     return row;
 }
 
@@ -849,15 +943,13 @@ static AdwPreferencesPage *build_appearance_page(scratch_settings_view_t *v) {
     adw_preferences_group_add(ADW_PREFERENCES_GROUP(theme_grp), v->oled_switch);
 
     GtkWidget *typo_grp = adw_preferences_group_new();
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(typo_grp), "Typography & Motion");
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(typo_grp), "Typography &amp; Motion");
 
-    v->font_entry = adw_entry_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->font_entry), "Font Family");
-    gtk_editable_set_text(GTK_EDITABLE(v->font_entry), v->cfg.theme_font_family);
-    adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(v->font_entry), TRUE);
+    v->font_entry = make_entry_row("Font Family", v->cfg.theme_font_family, true);
     g_signal_connect(v->font_entry, "apply", G_CALLBACK(on_font_entry_applied), v);
 
     v->font_spin = adw_spin_row_new_with_range((double)SCRATCH_FONT_SIZE_MIN, (double)SCRATCH_FONT_SIZE_MAX, 1.0);
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(v->font_spin), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->font_spin), "Font Size (pt)");
     adw_spin_row_set_value(ADW_SPIN_ROW(v->font_spin), (double)v->cfg.theme_font_size);
     g_signal_connect(v->font_spin, "notify::value", G_CALLBACK(on_appearance_changed), v);
@@ -879,7 +971,7 @@ static GtkWidget *build_behavior_editor_group(scratch_settings_view_t *v) {
     assert(v->dialog != NULL);
 
     GtkWidget *grp = adw_preferences_group_new();
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp), "Editor & Capture");
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp), "Editor &amp; Capture");
 
     static const char *const FMT_ITEMS[] = { "None (Plain Text)", "Markdown", "Org-mode", NULL };
     v->fmt_combo = make_combo_row("Formatting Mode", FMT_ITEMS, (guint)v->cfg.editor_format_mode);
@@ -913,6 +1005,46 @@ static GtkWidget *build_behavior_editor_group(scratch_settings_view_t *v) {
     return grp;
 }
 
+static GtkWidget *build_behavior_emacs_group(scratch_settings_view_t *v) {
+    assert(v != NULL);
+    assert(v->dialog != NULL);
+
+    GtkWidget *grp = adw_preferences_group_new();
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp), "Emacs Integration");
+    adw_preferences_group_set_description(
+        ADW_PREFERENCES_GROUP(grp),
+        "Optionally mirror your persistent buffer into a running Emacs *scratch* buffer via emacsclient."
+    );
+
+    v->emacs_inject_switch = make_switch_row(
+        "Inject into Emacs *scratch*",
+        "Mirror buffer saves and sync merges into a running Emacs daemon",
+        v->cfg.emacs_inject_scratch
+    );
+    g_signal_connect(v->emacs_inject_switch, "notify::active", G_CALLBACK(on_behavior_changed), v);
+
+    v->emacs_socket_entry = make_entry_row(
+        "Emacs Server Socket (blank = default)",
+        v->cfg.emacs_socket_name,
+        true
+    );
+    g_signal_connect(v->emacs_socket_entry, "apply", G_CALLBACK(on_emacs_socket_applied), v);
+
+    GtkWidget *test_row = make_action_row(
+        "Inject into Emacs Now",
+        "Test pushing the current persistent buffer into Emacs *scratch*"
+    );
+    GtkWidget *test_btn = gtk_button_new_with_label("Test Inject");
+    gtk_widget_set_valign(test_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(test_btn, "clicked", G_CALLBACK(on_emacs_test_inject_clicked), v);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(test_row), test_btn);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(grp), v->emacs_inject_switch);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(grp), v->emacs_socket_entry);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(grp), test_row);
+    return grp;
+}
+
 static AdwPreferencesPage *build_behavior_page(scratch_settings_view_t *v) {
     assert(v != NULL);
     assert(v->dialog != NULL);
@@ -923,7 +1055,7 @@ static AdwPreferencesPage *build_behavior_page(scratch_settings_view_t *v) {
     adw_preferences_page_set_icon_name(ADW_PREFERENCES_PAGE(page), "preferences-system-symbolic");
 
     GtkWidget *win_grp = adw_preferences_group_new();
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(win_grp), "Window & Tray");
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(win_grp), "Window &amp; Tray");
 
     static const char *const MODE_ITEMS[] = { "Taskbar Dropdown", "Normal Window", NULL };
     v->win_mode_combo = make_combo_row("Window Mode", MODE_ITEMS, (guint)v->cfg.window_mode);
@@ -947,15 +1079,13 @@ static AdwPreferencesPage *build_behavior_page(scratch_settings_view_t *v) {
     GtkWidget *hk_grp = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(hk_grp), "Global Hotkey");
 
-    v->hotkey_row = adw_action_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->hotkey_row), v->cfg.hotkey_accelerator);
     const scratch_hotkey_backend_t bk = (v->hotkey != NULL)
         ? scratch_hotkey_get_backend(v->hotkey)
         : SCRATCH_HOTKEY_NONE;
     const char *bk_label = (bk == SCRATCH_HOTKEY_PORTAL)
         ? "Backend: XDG Desktop Portal"
         : ((bk == SCRATCH_HOTKEY_X11) ? "Backend: X11 XGrabKey" : "Backend: IPC CLI (`scratch toggle`)");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(v->hotkey_row), bk_label);
+    v->hotkey_row = make_action_row(v->cfg.hotkey_accelerator, bk_label);
 
     GtkWidget *hk_btn = gtk_button_new_with_label("Configure Hotkey");
     gtk_widget_set_valign(hk_btn, GTK_ALIGN_CENTER);
@@ -965,6 +1095,7 @@ static AdwPreferencesPage *build_behavior_page(scratch_settings_view_t *v) {
 
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page), ADW_PREFERENCES_GROUP(win_grp));
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page), ADW_PREFERENCES_GROUP(build_behavior_editor_group(v)));
+    adw_preferences_page_add(ADW_PREFERENCES_PAGE(page), ADW_PREFERENCES_GROUP(build_behavior_emacs_group(v)));
     adw_preferences_page_add(ADW_PREFERENCES_PAGE(page), ADW_PREFERENCES_GROUP(hk_grp));
     return ADW_PREFERENCES_PAGE(page);
 }
@@ -1068,7 +1199,7 @@ static GtkWidget *build_sync_transports_group(scratch_settings_view_t *v) {
     assert(v->dialog != NULL);
 
     GtkWidget *grp = adw_preferences_group_new();
-    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp), "Transports & Identity");
+    adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp), "Transports &amp; Identity");
 
     v->mdns_switch = make_switch_row("LAN Auto-Discovery (mDNS)", "Discover paired devices on local Wi-Fi/Ethernet", v->cfg.sync_mdns_enabled);
     g_signal_connect(v->mdns_switch, "notify::active", G_CALLBACK(on_sync_settings_changed), v);
@@ -1076,13 +1207,11 @@ static GtkWidget *build_sync_transports_group(scratch_settings_view_t *v) {
     v->ble_switch = make_switch_row("Bluetooth LE Proximity Sync", "Opt-in direct L2CAP CoC sync over BlueZ", v->cfg.sync_bluetooth_enabled);
     g_signal_connect(v->ble_switch, "notify::active", G_CALLBACK(on_sync_settings_changed), v);
 
-    v->dev_name_entry = adw_entry_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->dev_name_entry), "Device Name");
-    gtk_editable_set_text(GTK_EDITABLE(v->dev_name_entry), v->cfg.sync_device_name);
-    adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(v->dev_name_entry), TRUE);
+    v->dev_name_entry = make_entry_row("Device Name", v->cfg.sync_device_name, true);
     g_signal_connect(v->dev_name_entry, "apply", G_CALLBACK(on_dev_name_applied), v);
 
     v->port_spin = adw_spin_row_new_with_range(0.0, (double)SCRATCH_SYNC_PORT_MAX, 1.0);
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(v->port_spin), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->port_spin), "Listen Port (0 = Auto)");
     adw_spin_row_set_value(ADW_SPIN_ROW(v->port_spin), (double)v->cfg.sync_listen_port);
     g_signal_connect(v->port_spin, "notify::value", G_CALLBACK(on_sync_settings_changed), v);
@@ -1113,7 +1242,7 @@ static AdwPreferencesPage *build_sync_page(scratch_settings_view_t *v) {
     v->sync_enable_switch = make_switch_row("Enable Peer Sync", "Listen for and sync with explicitly paired devices", v->cfg.sync_enabled);
     g_signal_connect(v->sync_enable_switch, "notify::active", G_CALLBACK(on_sync_settings_changed), v);
 
-    v->sync_status_row = adw_action_row_new();
+    v->sync_status_row = make_action_row("", NULL);
     v->sync_now_btn = gtk_button_new_with_label("Sync Now");
     gtk_widget_set_valign(v->sync_now_btn, GTK_ALIGN_CENTER);
     g_signal_connect(v->sync_now_btn, "clicked", G_CALLBACK(on_sync_now_clicked), v);
@@ -1125,17 +1254,17 @@ static AdwPreferencesPage *build_sync_page(scratch_settings_view_t *v) {
     GtkWidget *pair_grp = adw_preferences_group_new();
     adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(pair_grp), "Pair New Device");
 
-    GtkWidget *qr_row = adw_action_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(qr_row), "Show Pairing QR Code");
-    adw_action_row_set_subtitle(ADW_ACTION_ROW(qr_row), "Scan from iOS or another Linux desktop (120s TTL)");
+    GtkWidget *qr_row = make_action_row(
+        "Show Pairing QR Code",
+        "Scan from iOS or another Linux desktop (120s TTL)"
+    );
     GtkWidget *qr_btn = gtk_button_new_with_label("Show QR");
     gtk_widget_add_css_class(qr_btn, "suggested-action");
     gtk_widget_set_valign(qr_btn, GTK_ALIGN_CENTER);
     g_signal_connect(qr_btn, "clicked", G_CALLBACK(on_show_qr_clicked), v);
     adw_action_row_add_suffix(ADW_ACTION_ROW(qr_row), qr_btn);
 
-    v->pair_uri_entry = adw_entry_row_new();
-    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(v->pair_uri_entry), "Pair via URI");
+    v->pair_uri_entry = make_entry_row("Pair via URI", NULL, false);
     GtkWidget *conn_btn = gtk_button_new_with_label("Connect");
     gtk_widget_set_valign(conn_btn, GTK_ALIGN_CENTER);
     g_signal_connect(conn_btn, "clicked", G_CALLBACK(on_pair_uri_connect_clicked), v);
@@ -1340,9 +1469,7 @@ static void populate_archive_rows(archives_ctx_t *ctx, GtkWidget *list) {
         char sub[192];
         (void)snprintf(sub, sizeof(sub), "%s  •  %zu B", ts, e->size_bytes);
 
-        GtkWidget *row = adw_action_row_new();
-        adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), e->filename);
-        adw_action_row_set_subtitle(ADW_ACTION_ROW(row), sub);
+        GtkWidget *row = make_action_row(e->filename, sub);
         gtk_list_box_append(GTK_LIST_BOX(list), row);
     }
 }
@@ -1460,15 +1587,40 @@ void scratch_ui_present_about(GtkWindow *parent) {
     assert(dlg != NULL);
     adw_about_dialog_set_application_name(ADW_ABOUT_DIALOG(dlg), "*scratch*");
     adw_about_dialog_set_application_icon(ADW_ABOUT_DIALOG(dlg), "net.theesfeld.scratchbuf");
-    adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dlg), "1.0.0");
+    adw_about_dialog_set_version(ADW_ABOUT_DIALOG(dlg), "1.1.0");
     adw_about_dialog_set_developer_name(ADW_ABOUT_DIALOG(dlg), "TJ Theesfeld");
-    adw_about_dialog_set_copyright(ADW_ABOUT_DIALOG(dlg), "Copyright © 2026 TJ Theesfeld <william@theesfeld.net>");
+    adw_about_dialog_set_copyright(
+        ADW_ABOUT_DIALOG(dlg),
+        "Copyright © 2026 TJ Theesfeld &lt;william@theesfeld.net&gt;"
+    );
     adw_about_dialog_set_comments(
         ADW_ABOUT_DIALOG(dlg),
-        "Persistent scratch buffer with inline math, Markdown & Org-mode styling, and zero-server E2EE Peer Sync."
+        "Standalone persistent *scratch* buffer for Linux (GTK4/libadwaita + Unix CLI) "
+        "with inline math, Markdown &amp; Org-mode, optional Emacs *scratch* injection, "
+        "and optional zero-server encrypted Peer Sync with the companion iOS &amp; iPadOS app."
     );
     adw_about_dialog_set_website(ADW_ABOUT_DIALOG(dlg), "https://theesfeld.net");
-    adw_about_dialog_set_issue_url(ADW_ABOUT_DIALOG(dlg), "https://github.com/the-shop/scratchbuf-linux/issues");
+    adw_about_dialog_set_issue_url(ADW_ABOUT_DIALOG(dlg), "https://github.com/theesfeld/scratchbuf-linux/issues");
+    adw_about_dialog_add_link(
+        ADW_ABOUT_DIALOG(dlg),
+        "Companion iOS / iPadOS App",
+        "https://github.com/theesfeld/scratchbuf-ios"
+    );
+    adw_about_dialog_add_link(
+        ADW_ABOUT_DIALOG(dlg),
+        "Website (theesfeld.net)",
+        "https://theesfeld.net"
+    );
+    adw_about_dialog_add_link(
+        ADW_ABOUT_DIALOG(dlg),
+        "Linux Source (GitHub)",
+        "https://github.com/theesfeld/scratchbuf-linux"
+    );
+    adw_about_dialog_add_link(
+        ADW_ABOUT_DIALOG(dlg),
+        "Buy Me a Coffee",
+        "https://buymeacoffee.com/theesfeld"
+    );
     adw_about_dialog_set_license_type(ADW_ABOUT_DIALOG(dlg), GTK_LICENSE_CUSTOM);
     adw_about_dialog_set_license(
         ADW_ABOUT_DIALOG(dlg),

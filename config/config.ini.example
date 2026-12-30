@@ -70,3 +70,9 @@ mdns_enabled = true
 bluetooth_enabled = false
 # Periodic automatic sync interval in seconds (integer: 5..3600)
 auto_sync_secs = 30
+
+[emacs]
+# Opt-in: mirror your persistent buffer into a running Emacs *scratch* buffer via emacsclient (bool: true | false)
+inject_scratch = false
+# Optional Emacs server socket name or path (blank = auto-detect default server)
+socket_name =

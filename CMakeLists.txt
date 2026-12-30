@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(scratchbuf
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Persistent Emacs *scratch* buffer for Linux with inline math, Markdown, Org-mode, and P2P sync"
     LANGUAGES C
 )
@@ -98,6 +98,7 @@ add_library(scratch_core_io STATIC
     src/storage.c
     src/ipc.c
     src/core_bridge.c
+    src/emacs_bridge.c
 )
 target_include_directories(scratch_core_io PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(scratch_core_io SYSTEM PUBLIC "${SCRATCHBUF_CORE_DIR}/scratchbuf-core/include")
@@ -235,6 +236,11 @@ if(BUILD_TESTING)
     target_compile_options(test_cli PRIVATE ${STRICT_C_FLAGS} -UNDEBUG)
     target_link_libraries(test_cli PRIVATE scratch_cli scratch_sync scratch_core_io)
     add_test(NAME cli_tests COMMAND test_cli)
+
+    add_executable(test_emacs_bridge tests/test_emacs_bridge.c)
+    target_compile_options(test_emacs_bridge PRIVATE ${STRICT_C_FLAGS} -UNDEBUG)
+    target_link_libraries(test_emacs_bridge PRIVATE scratch_core_io)
+    add_test(NAME emacs_bridge_tests COMMAND test_emacs_bridge)
 endif()
 
 # Standard FHS / Freedesktop / systemd install layout (supports PREFIX and DESTDIR)

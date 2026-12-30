@@ -123,6 +123,10 @@ typedef struct {
     bool sync_mdns_enabled;
     bool sync_bluetooth_enabled;
     int sync_auto_sync_secs;
+
+    /* [emacs] */
+    bool emacs_inject_scratch;
+    char emacs_socket_name[SCRATCH_CONFIG_STR_MAX];
 } scratch_config_t;
 
 /**
@@ -219,6 +223,17 @@ const char *scratch_format_mode_name(scratch_format_mode_t mode);
 
 /** Return buffer file extension (`"txt"`, `"md"`, `"org"`) for a format mode. */
 const char *scratch_format_mode_extension(scratch_format_mode_t mode);
+
+/**
+ * Validate an optional Emacs server socket name (`[emacs].socket_name`).
+ * Allows empty string (auto-detect default server). Non-empty values must not
+ * start with `'-'`, must not contain `".."`, and may contain only
+ * `[A-Za-z0-9._/@:-]` within `SCRATCH_CONFIG_STR_MAX - 1` bytes.
+ *
+ * @param val Candidate socket name string.
+ * @return true if valid, false otherwise.
+ */
+bool scratch_config_is_valid_emacs_socket(const char *val);
 
 #ifdef __cplusplus
 }

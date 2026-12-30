@@ -10,6 +10,7 @@
 #include "cli.h"
 
 #include "core_bridge.h"
+#include "emacs_bridge.h"
 #include "ipc.h"
 #include "peer_store.h"
 #include "scratchbuf_sync.h"
@@ -33,7 +34,7 @@
 #include <unistd.h>
 
 /** Application semantic version string. */
-#define SCRATCH_CLI_VERSION "1.0.0"
+#define SCRATCH_CLI_VERSION "1.1.0"
 
 /** Maximum CLI argument count accepted by parser. */
 #define SCRATCH_CLI_MAX_ARGS 256
@@ -565,6 +566,8 @@ static bool cli_parse_subcommand(
         sub = SCRATCH_CMD_STATUS;
     } else if (strcmp(arg, "peers") == 0) {
         sub = SCRATCH_CMD_PEERS;
+    } else if (strcmp(arg, "emacs-inject") == 0) {
+        sub = SCRATCH_CMD_EMACS_INJECT;
     } else {
         cli_set_err_arg(err_buf, err_cap, "unknown subcommand or unexpected argument", arg);
         return false;
@@ -675,7 +678,8 @@ static int cli_cmd_help(const scratch_cli_opts_t *opts) {
     (void)fprintf(stdout, "  %spair%s [URI]          Show terminal QR to pair, or dial a pairing URI\n", c, r);
     (void)fprintf(stdout, "  %ssync%s                Sync now via daemon or one-shot peer sweep\n", c, r);
     (void)fprintf(stdout, "  %sstatus%s              Show daemon, buffer, and ScratchSync status\n", c, r);
-    (void)fprintf(stdout, "  %speers%s [FLAGS]       List, --remove <id>, or --add-endpoint <id> <host:port>\n\n", c, r);
+    (void)fprintf(stdout, "  %speers%s [FLAGS]       List, --remove <id>, or --add-endpoint <id> <host:port>\n", c, r);
+    (void)fprintf(stdout, "  %semacs-inject%s        Inject current buffer into running Emacs *scratch*\n\n", c, r);
     (void)fprintf(stdout, "%sOPTIONS:%s\n", b, r);
     (void)fputs(
         "  -h, --help                Show this help summary and exit\n"
@@ -951,6 +955,13 @@ static int cli_cmd_capture(
     if (st != SCRATCH_STORAGE_OK) {
         (void)fputs("scratch: failed to persist capture to scratch buffer\n", stderr);
         return 1;
+    }
+    if (cfg->emacs_inject_scratch) {
+        char buf_path[SCRATCH_PATH_MAX];
+        const char *ext = scratch_format_mode_extension(cfg->editor_format_mode);
+        if (scratch_xdg_buffer_path(paths, ext, buf_path, sizeof(buf_path)) == SCRATCH_XDG_OK) {
+            (void)scratch_emacs_inject_sync(buf_path, cfg->emacs_socket_name, SCRATCH_EMACS_DEFAULT_TIMEOUT_MS);
+        }
     }
     return 0;
 }
@@ -1776,7 +1787,8 @@ static void cli_print_status_json(
     cli_fprint_json_str(stdout, cfg->sync_device_name);
     (void)fputs(",\"local_peer_id\":", stdout);
     cli_fprint_json_str(stdout, (local_peer_id[0] != '\0') ? local_peer_id : NULL);
-    (void)fprintf(stdout, ",\"peer_count\":%zu}\n", peer_count);
+    (void)fprintf(stdout, ",\"peer_count\":%zu,\"emacs_inject_scratch\":%s}\n",
+                  peer_count, cfg->emacs_inject_scratch ? "true" : "false");
     (void)fflush(stdout);
 }
 
@@ -1825,6 +1837,10 @@ static void cli_print_status_card(
     (void)fprintf(stdout, "%s%s%s Sync     : %s (device: %s, peers: %zu)\n",
                   c, bar, r, cfg->sync_enabled ? "enabled" : "disabled",
                   cfg->sync_device_name, peer_count);
+    (void)fprintf(stdout, "%s%s%s Emacs    : %s%s%s\n",
+                  c, bar, r, cfg->emacs_inject_scratch ? "enabled" : "disabled",
+                  (cfg->emacs_socket_name[0] != '\0') ? " — socket: " : "",
+                  cfg->emacs_socket_name);
     if (local_peer_id[0] != '\0') {
         (void)fprintf(stdout, "%s%s%s Peer ID  : %s\n", c, bar, r, local_peer_id);
     }
@@ -2071,6 +2087,41 @@ static int cli_cmd_peers(
     return rc;
 }
 
+static int cli_cmd_emacs_inject(
+    const scratch_cli_opts_t *opts,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg
+) {
+    assert(opts != NULL);
+    assert(paths != NULL && cfg != NULL);
+
+    char buf_path[SCRATCH_PATH_MAX];
+    const char *ext = scratch_format_mode_extension(cfg->editor_format_mode);
+    if (scratch_xdg_buffer_path(paths, ext, buf_path, sizeof(buf_path)) != SCRATCH_XDG_OK) {
+        (void)fputs("scratch: invalid buffer path for Emacs injection\n", stderr);
+        return 1;
+    }
+    if (access(buf_path, R_OK) != 0) {
+        (void)fprintf(stderr, "scratch: buffer file not readable: %s\n", buf_path);
+        return 1;
+    }
+
+    const scratch_emacs_status_t st = scratch_emacs_inject_sync(
+        buf_path, cfg->emacs_socket_name, SCRATCH_EMACS_DEFAULT_TIMEOUT_MS
+    );
+    if (st == SCRATCH_EMACS_OK) {
+        const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
+        (void)fprintf(stdout, "%s%s%s\n",
+                      color ? ANSI_GREEN : "",
+                      scratch_emacs_status_message(st),
+                      color ? ANSI_RESET : "");
+        (void)fflush(stdout);
+        return 0;
+    }
+    (void)fprintf(stderr, "scratch: %s\n", scratch_emacs_status_message(st));
+    return 1;
+}
+
 /* ============================== Top-Level Dispatcher ============================== */
 
 static int cli_dispatch_command(
@@ -2117,6 +2168,8 @@ static int cli_dispatch_command(
             return cli_cmd_status(opts, paths, cfg);
         case SCRATCH_CMD_PEERS:
             return cli_cmd_peers(opts, paths);
+        case SCRATCH_CMD_EMACS_INJECT:
+            return cli_cmd_emacs_inject(opts, paths, cfg);
         case SCRATCH_CMD_INIT_CONFIG:
         case SCRATCH_CMD_MATH:
         case SCRATCH_CMD_HELP:

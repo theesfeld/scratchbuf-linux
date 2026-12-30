@@ -38,7 +38,8 @@ static void clear_scratch_env(void) {
         "SCRATCHBUF_EDITOR_INLINE_MATH", "SCRATCHBUF_HOTKEY_ACCELERATOR",
         "SCRATCHBUF_SYNC_ENABLED", "SCRATCHBUF_SYNC_DEVICE_NAME",
         "SCRATCHBUF_SYNC_LISTEN_PORT", "SCRATCHBUF_SYNC_MDNS_ENABLED",
-        "SCRATCHBUF_SYNC_BLUETOOTH_ENABLED", "SCRATCHBUF_SYNC_AUTO_SYNC_SECS"
+        "SCRATCHBUF_SYNC_BLUETOOTH_ENABLED", "SCRATCHBUF_SYNC_AUTO_SYNC_SECS",
+        "SCRATCHBUF_EMACS_INJECT_SCRATCH", "SCRATCHBUF_EMACS_SOCKET_NAME"
     };
     const size_t count = sizeof(vars) / sizeof(vars[0]);
     assert(count > 10U);
@@ -135,47 +136,23 @@ static void test_config_strict_parsing_and_errors(void) {
     static const char good_ini[] =
         "# comment line\n"
         "; semicolon comment\n"
-        "[theme]\n"
-        "preset = gruvbox\n"
-        "oled_black = true\n"
-        "font_family = JetBrains Mono\n"
-        "font_size = 18\n"
-        "animate = false\n"
-        "[window]\n"
-        "mode = window\n"
-        "dropdown_edge = bottom\n"
-        "width = 640\n"
-        "height = 720\n"
-        "esc_hides = false\n"
-        "start_hidden = true\n"
-        "[editor]\n"
-        "format_mode = org\n"
-        "inline_math = false\n"
-        "heading_folding = false\n"
-        "smart_typing = false\n"
-        "daily_date_divider = true\n"
-        "prepend_captures = true\n"
-        "clean_tracking_links = true\n"
-        "[hotkey]\n"
-        "accelerator = <Control><Alt>s\n"
-        "[sync]\n"
-        "enabled = true\n"
-        "device_name = thinkpad-x1\n"
-        "listen_port = 0\n"
-        "mdns_enabled = false\n"
-        "bluetooth_enabled = true\n"
-        "auto_sync_secs = 120\n";
+        "[theme]\npreset = gruvbox\noled_black = true\nfont_family = JetBrains Mono\nfont_size = 18\nanimate = false\n"
+        "[window]\nmode = window\ndropdown_edge = bottom\nwidth = 640\nheight = 720\nesc_hides = false\nstart_hidden = true\n"
+        "[editor]\nformat_mode = org\ninline_math = false\nheading_folding = false\nsmart_typing = false\n"
+        "daily_date_divider = true\nprepend_captures = true\nclean_tracking_links = true\n"
+        "[hotkey]\naccelerator = <Control><Alt>s\n"
+        "[sync]\nenabled = true\ndevice_name = thinkpad-x1\nlisten_port = 0\n"
+        "mdns_enabled = false\nbluetooth_enabled = true\nauto_sync_secs = 120\n"
+        "[emacs]\ninject_scratch = true\nsocket_name = /run/user/1000/emacs/work_srv-1\n";
 
     CHECK(scratch_config_parse_string(&cfg, good_ini, strlen(good_ini), &err) == SCRATCH_CFG_OK);
     CHECK(cfg.theme_preset == SCRATCH_THEME_GRUVBOX);
-    CHECK(cfg.theme_oled_black);
-    CHECK(cfg.theme_font_size == 18);
-    CHECK(cfg.window_mode == SCRATCH_WINDOW_NORMAL);
-    CHECK(cfg.window_dropdown_edge == SCRATCH_EDGE_BOTTOM);
+    CHECK(cfg.theme_oled_black && cfg.theme_font_size == 18);
+    CHECK(cfg.window_mode == SCRATCH_WINDOW_NORMAL && cfg.window_dropdown_edge == SCRATCH_EDGE_BOTTOM);
     CHECK(cfg.editor_format_mode == SCRATCH_FORMAT_ORG);
-    CHECK(cfg.sync_enabled);
-    CHECK(cfg.sync_listen_port == 0U);
-    CHECK(cfg.sync_auto_sync_secs == 120);
+    CHECK(cfg.sync_enabled && cfg.sync_listen_port == 0U && cfg.sync_auto_sync_secs == 120);
+    CHECK(cfg.emacs_inject_scratch);
+    CHECK(strcmp(cfg.emacs_socket_name, "/run/user/1000/emacs/work_srv-1") == 0);
 
     char formatted[2048];
     const int n = scratch_config_format_ini(&cfg, formatted, sizeof(formatted));
@@ -183,8 +160,13 @@ static void test_config_strict_parsing_and_errors(void) {
     scratch_config_t rt;
     scratch_config_init_defaults(&rt);
     CHECK(scratch_config_parse_string(&rt, formatted, (size_t)n, &err) == SCRATCH_CFG_OK);
-    CHECK(strcmp(rt.sync_device_name, "thinkpad-x1") == 0);
-    CHECK(rt.window_width == 640);
+    CHECK(strcmp(rt.sync_device_name, "thinkpad-x1") == 0 && rt.window_width == 640);
+    CHECK(rt.emacs_inject_scratch);
+    CHECK(strcmp(rt.emacs_socket_name, "/run/user/1000/emacs/work_srv-1") == 0);
+
+    static const char empty_sock_ini[] = "[emacs]\ninject_scratch = false\nsocket_name =\n";
+    CHECK(scratch_config_parse_string(&rt, empty_sock_ini, strlen(empty_sock_ini), &err) == SCRATCH_CFG_OK);
+    CHECK(!rt.emacs_inject_scratch && rt.emacs_socket_name[0] == '\0');
 }
 
 static void test_config_rejects_invalid_inputs(void) {
@@ -204,10 +186,17 @@ static void test_config_rejects_invalid_inputs(void) {
         "[window]\nheight = 1601\n",
         "[sync]\nlisten_port = 80\n",
         "[sync]\nauto_sync_secs = 4\n",
-        "[theme]\nfont_family = Bad\"Font;\n"
+        "[theme]\nfont_family = Bad\"Font;\n",
+        "[emacs]\ninject_scratch = yes\n",
+        "[emacs]\nunknown_key = true\n",
+        "[emacs]\nsocket_name = -e\n",
+        "[emacs]\nsocket_name = --eval\n",
+        "[emacs]\nsocket_name = ../escape\n",
+        "[emacs]\nsocket_name = bad server\n",
+        "[emacs]\nsocket_name = bad;cmd\n"
     };
     const size_t count = sizeof(bad_cases) / sizeof(bad_cases[0]);
-    assert(count == 12U);
+    assert(count == 19U);
     assert(bad_cases[0] != NULL);
 
     for (size_t i = 0U; i < count; ++i) {
@@ -260,6 +249,8 @@ static void test_config_layered_precedence(const char *root) {
     CHECK(setenv("XDG_CONFIG_DIRS", dirs_env, 1) == 0);
     CHECK(setenv("XDG_CONFIG_HOME", user_env, 1) == 0);
     CHECK(setenv("SCRATCHBUF_THEME_FONT_SIZE", "20", 1) == 0);
+    CHECK(setenv("SCRATCHBUF_EMACS_INJECT_SCRATCH", "true", 1) == 0);
+    CHECK(setenv("SCRATCHBUF_EMACS_SOCKET_NAME", "dev-emacs", 1) == 0);
 
     scratch_xdg_paths_t paths;
     CHECK(scratch_xdg_resolve(&paths) == SCRATCH_XDG_OK);
@@ -272,6 +263,8 @@ static void test_config_layered_precedence(const char *root) {
     CHECK(cfg.theme_font_size == 20);
     CHECK(cfg.window_width == 600);
     CHECK(cfg.window_height == 777);
+    CHECK(cfg.emacs_inject_scratch);
+    CHECK(strcmp(cfg.emacs_socket_name, "dev-emacs") == 0);
 }
 
 static void test_themes_wcag_and_css(void) {

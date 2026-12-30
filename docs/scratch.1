@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: LicenseRef-MITNC-1.0
 .\" Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
-.TH SCRATCH 1 "2026-12-30" "scratchbuf 1.0.0" "User Commands"
+.TH SCRATCH 1 "2026-12-30" "scratchbuf 1.1.0" "User Commands"
 .SH NAME
 scratch \- persistent Emacs *scratch* buffer, Unix pipeline, and P2P sync for Linux
 .SH SYNOPSIS
@@ -9,11 +9,16 @@ scratch \- persistent Emacs *scratch* buffer, Unix pipeline, and P2P sync for Li
 .RI [ COMMAND ]
 .SH DESCRIPTION
 .B scratch
-is a native Linux GTK4 and libadwaita companion to Scratchbuf for iOS and iPadOS.
+is a standalone native Linux GTK4 and libadwaita application and Unix CLI utility,
+and pairs natively with the companion Scratchbuf app for iOS and iPadOS
+.RI ( https://theesfeld.net ).
 It provides a single persistent Emacs-inspired scratch buffer with inline
 .B =
 math evaluation, mutually exclusive Plain Text, Markdown, and Org-mode styling,
 unified heading folding, WCAG 2.2 AA themes, dropdown or regular window presentation,
+opt-in injection into a running Emacs
+.I *scratch*
+buffer,
 and optional zero-server encrypted peer-to-peer synchronization (ScratchSync).
 .PP
 All data remains strictly local by default.
@@ -52,6 +57,24 @@ Present the running Scratchbuf window (or launch the GUI if no daemon is running
 .B hide
 Hide the running Scratchbuf window to the system tray.
 Clean no-op if the daemon is not running.
+.TP
+.B emacs\-inject
+Push the current persistent scratch buffer into a running Emacs daemon's
+.I *scratch*
+buffer via
+.BR emacsclient (1).
+Spawns
+.B emacsclient
+directly with
+.BR fork (2)
+and
+.BR execvp (3)
+and loads the saved buffer file verbatim from disk without ever evaluating buffer text as Emacs Lisp.
+Honors
+.I [emacs].socket_name
+(or
+.BR SCRATCHBUF_EMACS_SOCKET_NAME )
+when targeting a named Emacs server socket.
 .TP
 .BR pair " [" \fIURI\fR ]
 Run an interactive zero-server Noise_XXpsk3 pairing ceremony with 6-word SAS confirmation.
@@ -249,8 +272,10 @@ Environment overrides matching Strict INI keys, such as
 .BR SCRATCHBUF_THEME_FONT_SIZE ,
 .BR SCRATCHBUF_WINDOW_MODE ,
 .BR SCRATCHBUF_EDITOR_FORMAT_MODE ,
+.BR SCRATCHBUF_SYNC_ENABLED ,
+.BR SCRATCHBUF_EMACS_INJECT_SCRATCH ,
 and
-.BR SCRATCHBUF_SYNC_ENABLED .
+.BR SCRATCHBUF_EMACS_SOCKET_NAME .
 .SH FILES
 .TP
 .I $XDG_CONFIG_HOME/scratchbuf/config.ini
@@ -259,7 +284,18 @@ User Strict INI configuration file (sections:
 .BR [window] ,
 .BR [editor] ,
 .BR [hotkey] ,
-.BR [sync] ).
+.BR [sync] ,
+.BR [emacs] ).
+The
+.B [emacs]
+section supports
+.I inject_scratch
+(boolean, default
+.IR false )
+and
+.I socket_name
+(optional Emacs server socket name passed to
+.BR "emacsclient \-s" ).
 .TP
 .I $XDG_DATA_HOME/scratchbuf/scratch.{md,org,txt}
 Persistent scratch buffer file matching
@@ -288,7 +324,7 @@ Single-instance Unix domain control socket (mode 0600).
 Successful execution.
 .TP
 .B 1
-Runtime, IPC, math evaluation, pairing, or filesystem I/O error.
+Runtime, IPC, math evaluation, pairing, Emacs injection, or filesystem I/O error.
 .TP
 .B 2
 Invalid command-line usage or Strict INI configuration validation error.
@@ -342,6 +378,16 @@ scratch --math "(19.99 * 3) * 1.0825"
 .EE
 .RE
 .PP
+Push the persistent scratch buffer into a running Emacs daemon's
+.I *scratch*
+buffer:
+.PP
+.RS
+.EX
+scratch emacs-inject
+.EE
+.RE
+.PP
 Pair with an iOS or Linux peer over terminal QR, inspect status, and sync:
 .PP
 .RS
@@ -353,6 +399,14 @@ scratch status --json
 scratch sync
 .EE
 .RE
+.SH SEE ALSO
+.BR emacsclient (1),
+.BR systemd.service (5)
+.PP
+Companion iOS and iPadOS app:
+.I https://github.com/theesfeld/scratchbuf-ios
+and
+.IR https://theesfeld.net .
 .SH AUTHOR
 TJ Theesfeld <william@theesfeld.net>
 .SH LICENSE

@@ -10,6 +10,7 @@
 
 #include "ui_app.h"
 
+#include "emacs_bridge.h"
 #include "hotkey.h"
 #include "ipc.h"
 #include "storage.h"
@@ -57,6 +58,7 @@ typedef struct {
     scratch_hotkey_t *hotkey;
     scratch_ipc_server_t *ipc;
     scratch_sync_net_t *sync_net;
+    scratch_emacs_injector_t *emacs_injector;
 
     guint save_timer_id;
     guint sigint_id;
@@ -78,6 +80,8 @@ static void hide_window(scratch_app_t *app);
 static void toggle_window(scratch_app_t *app);
 static void copy_all_to_clipboard(scratch_app_t *app);
 static void paste_and_append_clipboard(scratch_app_t *app);
+static void schedule_emacs_inject_if_enabled(scratch_app_t *app);
+static void run_manual_emacs_inject(scratch_app_t *app);
 
 /* =========================== Toast & Theme =========================== */
 
@@ -181,6 +185,39 @@ static void on_style_manager_changed(GObject *obj, GParamSpec *pspec, gpointer u
 
 /* =========================== Persistence & Window Visibility =========================== */
 
+static void schedule_emacs_inject_if_enabled(scratch_app_t *app) {
+    if (app == NULL || !app->cfg.emacs_inject_scratch || app->emacs_injector == NULL) {
+        return;
+    }
+    assert(app != NULL);
+    assert(app->emacs_injector != NULL);
+
+    char buf_path[SCRATCH_PATH_MAX];
+    const char *ext = scratch_format_mode_extension(app->cfg.editor_format_mode);
+    if (scratch_xdg_buffer_path(&app->paths, ext, buf_path, sizeof(buf_path)) == SCRATCH_XDG_OK) {
+        scratch_emacs_injector_schedule(app->emacs_injector, buf_path, app->cfg.emacs_socket_name);
+    }
+}
+
+static void run_manual_emacs_inject(scratch_app_t *app) {
+    assert(app != NULL);
+    assert(app->editor != NULL);
+
+    flush_pending_save(app, true);
+    char buf_path[SCRATCH_PATH_MAX];
+    const char *ext = scratch_format_mode_extension(app->cfg.editor_format_mode);
+    if (scratch_xdg_buffer_path(&app->paths, ext, buf_path, sizeof(buf_path)) != SCRATCH_XDG_OK) {
+        show_toast(app, "Invalid Emacs socket name or buffer path");
+        return;
+    }
+    const scratch_emacs_status_t st = scratch_emacs_inject_sync(
+        buf_path,
+        app->cfg.emacs_socket_name,
+        SCRATCH_EMACS_DEFAULT_TIMEOUT_MS
+    );
+    show_toast(app, scratch_emacs_status_message(st));
+}
+
 static void flush_pending_save(scratch_app_t *app, bool notify_sync) {
     assert(app != NULL);
     assert(app->editor != NULL);
@@ -195,9 +232,14 @@ static void flush_pending_save(scratch_app_t *app, bool notify_sync) {
     size_t len = 0U;
     char *text = scratch_editor_dup_text(app->editor, &len);
     if (text != NULL) {
-        (void)scratch_storage_save_buffer(&app->paths, app->cfg.editor_format_mode, text, len);
+        const scratch_storage_status_t st = scratch_storage_save_buffer(
+            &app->paths, app->cfg.editor_format_mode, text, len
+        );
         free(text);
         app->dirty = false;
+        if (st == SCRATCH_STORAGE_OK) {
+            schedule_emacs_inject_if_enabled(app);
+        }
         if (notify_sync && app->sync_net != NULL) {
             scratch_sync_net_notify_local_edit(app->sync_net);
         }
@@ -307,6 +349,7 @@ static void reload_buffer_from_disk(scratch_app_t *app, bool notify_sync) {
         scratch_editor_set_text(app->editor, text, len, false);
         free(text);
         app->dirty = false;
+        schedule_emacs_inject_if_enabled(app);
         if (notify_sync && app->sync_net != NULL) {
             scratch_sync_net_notify_local_edit(app->sync_net);
         }
@@ -364,6 +407,7 @@ static void apply_config_change(scratch_app_t *app, const scratch_config_t *new_
     const scratch_format_mode_t old_fmt = app->cfg.editor_format_mode;
     const scratch_window_mode_t old_win_mode = app->cfg.window_mode;
     const scratch_dropdown_edge_t old_edge = app->cfg.window_dropdown_edge;
+    const bool old_emacs = app->cfg.emacs_inject_scratch;
 
     if (old_fmt != new_cfg->editor_format_mode) {
         flush_pending_save(app, false);
@@ -398,6 +442,9 @@ static void apply_config_change(scratch_app_t *app, const scratch_config_t *new_
     }
     if (app->sync_net != NULL) {
         scratch_sync_net_reconfigure(app->sync_net, &app->cfg);
+    }
+    if (!old_emacs && app->cfg.emacs_inject_scratch) {
+        schedule_emacs_inject_if_enabled(app);
     }
     refresh_sync_pill(app);
 }
@@ -546,6 +593,7 @@ static gboolean on_sync_merge_main_thread(gpointer user_data) {
     scratch_app_t *app = msg->app;
     scratch_editor_set_text(app->editor, msg->text, msg->len, false);
     app->dirty = false;
+    schedule_emacs_inject_if_enabled(app);
     if (msg->had_conflict) {
         adw_banner_set_revealed(ADW_BANNER(app->banner), TRUE);
         show_toast(app, "Conflict archived");
@@ -856,6 +904,8 @@ static void on_act_simple(GSimpleAction *action, GVariant *param, gpointer user_
         copy_all_to_clipboard(app);
     } else if (strcmp(name, "paste-append") == 0) {
         paste_and_append_clipboard(app);
+    } else if (strcmp(name, "emacs-inject") == 0) {
+        run_manual_emacs_inject(app);
     } else if (strcmp(name, "jump-heading") == 0) {
         scratch_editor_show_jump_popover(app->editor, app->menu_btn);
     } else if (strcmp(name, "find") == 0) {
@@ -901,6 +951,7 @@ static GMenu *build_scratch_popover_menu(void) {
     g_menu_append(buf_sec, "View Archives…", "win.view-archives");
     g_menu_append(buf_sec, "Copy All", "win.copy-all");
     g_menu_append(buf_sec, "Paste & Append", "win.paste-append");
+    g_menu_append(buf_sec, "Inject into Emacs *scratch*", "win.emacs-inject");
     g_menu_append_section(root, NULL, G_MENU_MODEL(buf_sec));
     g_object_unref(buf_sec);
 
@@ -930,8 +981,8 @@ static void register_window_actions(scratch_app_t *app) {
 
     static const char *const SIMPLE_NAMES[] = {
         "archive-now", "view-archives", "copy-all", "paste-append",
-        "jump-heading", "find", "occur", "toggle-fold", "fold-all",
-        "unfold-all", "toggle-mode", "settings", "about", "quit"
+        "emacs-inject", "jump-heading", "find", "occur", "toggle-fold",
+        "fold-all", "unfold-all", "toggle-mode", "settings", "about", "quit"
     };
     for (size_t i = 0U; i < (sizeof(SIMPLE_NAMES) / sizeof(SIMPLE_NAMES[0])); ++i) {
         GSimpleAction *act = g_simple_action_new(SIMPLE_NAMES[i], NULL);
@@ -1179,6 +1230,7 @@ static void on_app_activate(GApplication *gapp, gpointer user_data) {
     g_signal_connect(win_key, "key-pressed", G_CALLBACK(on_window_key_pressed), app);
     gtk_widget_add_controller(app->window, win_key);
 
+    app->emacs_injector = scratch_emacs_injector_create();
     reload_buffer_from_disk(app, false);
     start_subsystems(app);
 
@@ -1215,6 +1267,8 @@ static void on_app_shutdown(GApplication *gapp, gpointer user_data) {
         app->sigterm_id = 0U;
     }
 
+    scratch_emacs_injector_destroy(app->emacs_injector);
+    app->emacs_injector = NULL;
     scratch_sync_net_destroy(app->sync_net);
     app->sync_net = NULL;
     scratch_ipc_server_stop(app->ipc);

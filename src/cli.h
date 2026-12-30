@@ -45,6 +45,7 @@ typedef enum {
     SCRATCH_CMD_SYNC,
     SCRATCH_CMD_STATUS,
     SCRATCH_CMD_PEERS,
+    SCRATCH_CMD_EMACS_INJECT,
     SCRATCH_CMD_INIT_CONFIG,
     SCRATCH_CMD_HELP,
     SCRATCH_CMD_VERSION
@@ -72,7 +73,7 @@ typedef struct {
  * Parse `argc`/`argv` according to POSIX CLI conventions (`-h`, `-V`, `-v`,
  * `-c`, `-p`, `-a`, `--prepend`, `--daemon`, `--math`, `--occur`, `--init-config`,
  * `--force`, `--color=...`, `--no-anim`, `--ascii`, `--json`, and subcommands
- * `cat`, `toggle`, `show`, `hide`, `pair`, `sync`, `status`, `peers`).
+ * `cat`, `toggle`, `show`, `hide`, `pair`, `sync`, `status`, `peers`, `emacs-inject`).
  *
  * @param argc     Argument count.
  * @param argv     Argument vector.

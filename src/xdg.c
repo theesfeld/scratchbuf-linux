@@ -62,7 +62,11 @@ static const char SCRATCH_DEFAULT_CONFIG_TEMPLATE[] =
     "listen_port = 41820\n"
     "mdns_enabled = true\n"
     "bluetooth_enabled = false\n"
-    "auto_sync_secs = 30\n";
+    "auto_sync_secs = 30\n"
+    "\n"
+    "[emacs]\n"
+    "inject_scratch = false\n"
+    "socket_name =\n";
 
 static bool is_valid_abs_env(const char *val) {
     assert(SCRATCH_PATH_MAX > 1U);
