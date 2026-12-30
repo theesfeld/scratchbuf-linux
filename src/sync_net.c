@@ -3907,11 +3907,11 @@ static void handle_inbound_stream(scratch_sync_net_t *net, int fd) {
         (void)close(fd);
         return;
     }
-    if (flen == 32U) {
+    if (flen == SCRATCHSYNC_XXPSK3_MSG1_LEN) {
         spawn_inbound_pair_worker(net, fd, first, flen);
         return;
     }
-    if (flen == 96U) {
+    if (flen == SCRATCHSYNC_IKPSK2_MSG1_LEN) {
         (void)run_net_sync_exchange(net, fd, false, NULL, first, flen);
     }
     (void)close(fd);
