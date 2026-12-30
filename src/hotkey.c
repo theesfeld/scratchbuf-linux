@@ -419,7 +419,11 @@ static void build_portal_request_path(
     if (unique != NULL) {
         const char *p = (unique[0] == ':') ? (unique + 1) : unique;
         for (size_t i = 0U; i < sizeof(sender) - 1U && p[i] != '\0'; ++i) {
-            sender[pos++] = (p[i] == '.') ? '_' : p[i];
+            if (p[i] == '.') {
+                sender[pos++] = '_';
+            } else {
+                sender[pos++] = p[i];
+            }
         }
     }
     sender[pos] = '\0';

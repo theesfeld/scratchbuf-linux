@@ -1094,11 +1094,17 @@ static bool cli_sas_confirm_prompt(
             break;
         }
     }
-    const char c0 = (pos < sizeof(line)) ? line[pos] : '\0';
+    char c0 = '\0';
+    if (pos < sizeof(line)) {
+        c0 = line[pos];
+    }
     if (c0 != 'y' && c0 != 'Y') {
         return false;
     }
-    const char next = (pos + 1U < sizeof(line)) ? line[pos + 1U] : '\0';
+    char next = '\0';
+    if (pos + 1U < sizeof(line)) {
+        next = line[pos + 1U];
+    }
     if (next == '\0' || next == '\n' || next == '\r' || next == ' ' || next == '\t') {
         return true;
     }
