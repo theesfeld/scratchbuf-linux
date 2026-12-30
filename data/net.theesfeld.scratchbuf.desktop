@@ -1,0 +1,19 @@
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Scratchbuf
+GenericName=Scratch Buffer
+Comment=Persistent Emacs *scratch* buffer with inline math, Markdown, Org-mode, and P2P sync
+Exec=scratch
+Icon=net.theesfeld.scratchbuf
+Terminal=false
+StartupNotify=true
+StartupWMClass=net.theesfeld.scratchbuf
+Categories=Utility;TextEditor;
+Keywords=scratch;notes;math;markdown;org;
+MimeType=text/plain;text/markdown;
+Actions=Toggle;
+
+[Desktop Action Toggle]
+Name=Toggle Scratch Buffer
+Exec=scratch --toggle

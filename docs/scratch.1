@@ -1,0 +1,359 @@
+.\" SPDX-License-Identifier: LicenseRef-MITNC-1.0
+.\" Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
+.TH SCRATCH 1 "2026-12-30" "scratchbuf 1.0.0" "User Commands"
+.SH NAME
+scratch \- persistent Emacs *scratch* buffer, Unix pipeline, and P2P sync for Linux
+.SH SYNOPSIS
+.B scratch
+.RI [ OPTIONS ]
+.RI [ COMMAND ]
+.SH DESCRIPTION
+.B scratch
+is a native Linux GTK4 and libadwaita companion to Scratchbuf for iOS and iPadOS.
+It provides a single persistent Emacs-inspired scratch buffer with inline
+.B =
+math evaluation, mutually exclusive Plain Text, Markdown, and Org-mode styling,
+unified heading folding, WCAG 2.2 AA themes, dropdown or regular window presentation,
+and optional zero-server encrypted peer-to-peer synchronization (ScratchSync).
+.PP
+All data remains strictly local by default.
+Configuration is stored in Strict INI format conforming to the XDG Base Directory Specification.
+.PP
+When invoked with no command or action flag,
+.B scratch
+automatically adapts to standard I/O pipelines:
+.IP \(bu 2
+If standard output is not a TTY (e.g.,
+.BR "scratch | grep TODO" ),
+the raw UTF-8 scratch buffer is written verbatim to standard output.
+.IP \(bu 2
+Otherwise, if standard input is not a TTY (e.g.,
+.BR "echo note | scratch" ),
+standard input is appended (or prepended when
+.I prepend_captures = true
+is configured) to the scratch buffer.
+.IP \(bu 2
+Otherwise, in an interactive terminal,
+.B scratch
+toggles visibility of the running GUI daemon or launches the GUI if no daemon is running.
+.SH COMMANDS
+.TP
+.B cat
+Write the raw UTF-8 scratch buffer contents verbatim to standard output.
+Reads from the live daemon via IPC if running, or directly from disk otherwise.
+.TP
+.B toggle
+Toggle visibility of the running Scratchbuf window via the single-instance Unix control socket,
+or launch the GUI if no daemon is running.
+.TP
+.B show
+Present the running Scratchbuf window (or launch the GUI if no daemon is running).
+.TP
+.B hide
+Hide the running Scratchbuf window to the system tray.
+Clean no-op if the daemon is not running.
+.TP
+.BR pair " [" \fIURI\fR ]
+Run an interactive zero-server Noise_XXpsk3 pairing ceremony with 6-word SAS confirmation.
+Without
+.IR URI ,
+binds an ephemeral listener and displays a scannable terminal QR code and pairing URI (120 s TTL).
+With a
+.I scratchsync://pair/v1?...
+.IR URI ,
+dials the responder's advertised endpoints and prompts to verify the 6-word security code.
+.TP
+.B sync
+Trigger an immediate ScratchSync session via the running daemon, or perform a one-shot peer sweep
+against all paired peers' saved endpoints when the daemon is not running.
+.TP
+.B status
+Display a summary card showing daemon state, buffer path, size/line/word metrics, UI mode/theme,
+and ScratchSync peer status.
+Combine with
+.B \-\-json
+for machine-readable JSON output.
+.TP
+.BR peers " [" \-\-remove " " \fIID\fR " | " \-\-add\-endpoint " " \fIID\fR " " \fIHOST:PORT\fR ]
+List the local peer ID and all paired ScratchSync devices.
+With
+.BR \-\-remove ,
+unpair and delete the specified peer ID.
+With
+.BR \-\-add\-endpoint ,
+register a direct remote TCP endpoint (e.g., Tailscale, WireGuard, IPv6
+.IR [addr]:port ,
+or LAN
+.IR host:port )
+for the specified peer.
+Combine with
+.B \-\-json
+for machine-readable JSON output.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Display a concise usage summary and exit with status 0.
+.TP
+.BR \-V ", " \-\-version
+Print version string and exit with status 0.
+.TP
+.BR \-v ", " \-\-verbose
+Enable verbose diagnostic logging on standard error.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Load an explicit Strict INI configuration file at highest file precedence.
+Fails with exit status 2 if the file does not exist or fails validation.
+.TP
+.B \-\-init\-config
+Create a documented default
+.I config.ini
+inside
+.IR $XDG_CONFIG_HOME/scratchbuf/ .
+Refuses to overwrite an existing file unless
+.B \-\-force
+is also specified.
+.TP
+.B \-\-force
+Allow
+.B \-\-init\-config
+to atomically replace an existing configuration file.
+.TP
+.BR \-p ", " \-\-print
+Write the raw UTF-8 scratch buffer contents verbatim to standard output (equivalent to
+.BR cat ).
+.TP
+.BR \-a ", " \-\-append " [" \fITEXT\fR ]
+Append
+.I TEXT
+(or standard input when
+.I TEXT
+is omitted) to the persistent scratch buffer.
+Honors
+.I prepend_captures = true
+if configured.
+.TP
+.BR \-\-prepend " [" \fITEXT\fR ]
+Prepend
+.I TEXT
+(or standard input when
+.I TEXT
+is omitted) to the top of the persistent scratch buffer.
+.TP
+.B \-\-daily\-divider
+Insert today's ISO-8601 date heading divider when capturing via
+.BR \-a / \-\-append ,
+.BR \-\-prepend ,
+or piped standard input.
+.TP
+.B \-\-daemon
+Start resident in the background without immediately presenting the window.
+Intended for use with
+.IR scratchbuf.service .
+.TP
+.B \-\-toggle
+Flag alias for the
+.B toggle
+subcommand.
+.TP
+.B \-\-show
+Flag alias for the
+.B show
+subcommand.
+.TP
+.B \-\-hide
+Flag alias for the
+.B hide
+subcommand.
+.TP
+.B \-\-sync\-now
+Flag alias for the
+.B sync
+subcommand.
+.TP
+.BR \-\-math " " \fIEXPR\fR
+Evaluate an inline arithmetic or unit-conversion expression via the shared Rust core engine
+and print the result to standard output.
+Exits with status 1 and writes an error to standard error if the expression cannot be evaluated.
+.TP
+.BR \-\-occur " " \fIPATTERN\fR
+Filter scratch buffer lines matching
+.I PATTERN
+(case-insensitive) and print numbered matching lines to standard output.
+.TP
+.BR \-\-color = \fIauto\fR|\fIalways\fR|\fInever\fR
+Control ANSI color output for CLI diagnostics, status cards, occur output, and terminal QR codes.
+Default is
+.BR auto ,
+which enables color on TTYs and disables color when piped, when
+.B TERM=dumb
+is set, or when
+.B NO_COLOR
+is non-empty.
+.TP
+.B \-\-no\-anim
+Disable terminal countdown animations (such as during
+.BR "scratch pair" )
+and disable GUI surface and revealer animations.
+.TP
+.B \-\-ascii
+Render an ASCII-only QR code during
+.B scratch pair
+instead of Unicode half-block glyphs.
+.TP
+.B \-\-json
+Emit compact, machine-readable JSON output for
+.B status
+and
+.B peers
+commands.
+.SH ENVIRONMENT
+.TP
+.B XDG_CONFIG_HOME
+Base directory for user-specific configuration (default:
+.IR ~/.config ).
+Relative paths are ignored per the XDG Base Directory Specification.
+.TP
+.B XDG_CONFIG_DIRS
+Colon-separated system configuration directories applied rightmost-first (default:
+.IR /etc/xdg ).
+Relative entries are ignored.
+.TP
+.B XDG_DATA_HOME
+Base directory for persistent user data (default:
+.IR ~/.local/share ).
+.TP
+.B XDG_STATE_HOME
+Base directory for persistent application state and logs (default:
+.IR ~/.local/state ).
+.TP
+.B XDG_CACHE_HOME
+Base directory for non-essential cached data (default:
+.IR ~/.cache ).
+.TP
+.B XDG_RUNTIME_DIR
+Owner-verified runtime directory for the single-instance control socket.
+When unset, relative, or not owned by the effective UID, falls back to
+.I $XDG_STATE_HOME/scratchbuf/run
+(never
+.IR /tmp ).
+.TP
+.B NO_COLOR
+When set to any non-empty value, disables ANSI color sequences in CLI output when
+.B \-\-color=auto
+is active.
+.TP
+.B SCRATCHBUF_*
+Environment overrides matching Strict INI keys, such as
+.BR SCRATCHBUF_THEME_PRESET ,
+.BR SCRATCHBUF_THEME_OLED_BLACK ,
+.BR SCRATCHBUF_THEME_FONT_SIZE ,
+.BR SCRATCHBUF_WINDOW_MODE ,
+.BR SCRATCHBUF_EDITOR_FORMAT_MODE ,
+and
+.BR SCRATCHBUF_SYNC_ENABLED .
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/scratchbuf/config.ini
+User Strict INI configuration file (sections:
+.BR [theme] ,
+.BR [window] ,
+.BR [editor] ,
+.BR [hotkey] ,
+.BR [sync] ).
+.TP
+.I $XDG_DATA_HOME/scratchbuf/scratch.{md,org,txt}
+Persistent scratch buffer file matching
+.IR [editor].format_mode .
+.TP
+.I $XDG_DATA_HOME/scratchbuf/attachments/
+Locally stored buffer attachments (mode 0700).
+.TP
+.I $XDG_DATA_HOME/scratchbuf/archives/
+Timestamped archive snapshots of previous buffer states (mode 0700).
+.TP
+.I $XDG_DATA_HOME/scratchbuf/identity.key
+Device cryptographic identity key for ScratchSync (mode 0600).
+.TP
+.I $XDG_DATA_HOME/scratchbuf/peers.json
+Trusted paired ScratchSync peer registry (mode 0600).
+.TP
+.I $XDG_STATE_HOME/scratchbuf/window.ini
+Persisted window geometry and scroll state.
+.TP
+.I $XDG_RUNTIME_DIR/scratchbuf/control.sock
+Single-instance Unix domain control socket (mode 0600).
+.SH EXIT STATUS
+.TP
+.B 0
+Successful execution.
+.TP
+.B 1
+Runtime, IPC, math evaluation, pairing, or filesystem I/O error.
+.TP
+.B 2
+Invalid command-line usage or Strict INI configuration validation error.
+.TP
+.B 3
+Target configuration file already exists when running
+.B \-\-init\-config
+without
+.BR \-\-force .
+.SH EXAMPLES
+Initialize a user configuration file:
+.PP
+.RS
+.EX
+scratch --init-config
+.EE
+.RE
+.PP
+Toggle the dropdown window from a compositor keybinding:
+.PP
+.RS
+.EX
+scratch toggle
+.EE
+.RE
+.PP
+Capture text from a Unix pipeline or prepend with a daily date divider:
+.PP
+.RS
+.EX
+echo "Remember to verify release checksums" | scratch
+git log -1 --oneline | scratch --prepend --daily-divider
+.EE
+.RE
+.PP
+Stream or filter the persistent scratch buffer in a pipeline:
+.PP
+.RS
+.EX
+scratch | grep -i TODO
+scratch --occur "release"
+.EE
+.RE
+.PP
+Evaluate inline math and unit conversions from the shell:
+.PP
+.RS
+.EX
+scratch --math "100 km to mi"
+scratch --math "(19.99 * 3) * 1.0825"
+.EE
+.RE
+.PP
+Pair with an iOS or Linux peer over terminal QR, inspect status, and sync:
+.PP
+.RS
+.EX
+scratch pair
+scratch pair --ascii "scratchsync://pair/v1?..."
+scratch peers --add-endpoint <peer_id> 100.64.0.12:47291
+scratch status --json
+scratch sync
+.EE
+.RE
+.SH AUTHOR
+TJ Theesfeld <william@theesfeld.net>
+.SH LICENSE
+MIT + NO CLAUDE License (MITNC-1.0), SPDX-License-Identifier: LicenseRef-MITNC-1.0.

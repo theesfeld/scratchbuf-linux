@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout scratchbuf-linux
+        uses: actions/checkout@v7
+
+      - name: Checkout shared Rust Core (scratchbuf-core & scratchbuf-sync)
+        uses: actions/checkout@v7
+        with:
+          repository: theesfeld/scratchbuf-ios
+          path: external/scratchbuf-ios
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake pkg-config groff \
+            libgtk-4-dev libadwaita-1-dev libglib2.0-dev libavahi-client-dev
+
+      - name: Build, verify, and package
+        run: |
+          make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" test
+          make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" sanitize
+          make man-lint
+          DESTDIR=/tmp/pkg PREFIX=/usr/local make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" install
+          tar -C /tmp/pkg -czf "scratchbuf-linux-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" usr
+          sha256sum "scratchbuf-linux-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            scratchbuf-linux-*.tar.gz
+            SHA256SUMS

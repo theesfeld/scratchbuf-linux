@@ -1,0 +1,27 @@
+# Build outputs
+build/
+build-*/
+external/
+target/
+*.o
+*.a
+*.so
+*.so.*
+*.d
+compile_commands.json
+
+# Packaging & release artifacts
+*.tar.gz
+*.tar.xz
+*.deb
+*.rpm
+SHA256SUMS
+
+# Editor & OS clutter
+.cache/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store

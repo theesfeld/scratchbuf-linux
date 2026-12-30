@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - name: Checkout scratchbuf-linux
+        uses: actions/checkout@v7
+
+      - name: Checkout shared Rust Core (scratchbuf-core & scratchbuf-sync)
+        uses: actions/checkout@v7
+        with:
+          repository: theesfeld/scratchbuf-ios
+          path: external/scratchbuf-ios
+
+      - name: Install build and desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake pkg-config clang clang-tidy groff desktop-file-utils \
+            libgtk-4-dev libadwaita-1-dev libglib2.0-dev libavahi-client-dev
+
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            external/scratchbuf-ios/Core/scratchbuf-core/target
+            external/scratchbuf-ios/Core/scratchbuf-sync/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('external/scratchbuf-ios/Core/*/Cargo.toml', 'external/scratchbuf-ios/Core/*/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Build and test (Release -Werror)
+        env:
+          CC: ${{ matrix.compiler }}
+        run: make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" test
+
+      - name: Run AddressSanitizer and UndefinedBehaviorSanitizer
+        env:
+          CC: ${{ matrix.compiler }}
+        run: make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" sanitize
+
+      - name: Static analysis (clang-tidy warnings-as-errors)
+        if: matrix.compiler == 'clang'
+        env:
+          CC: clang
+        run: make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" lint
+
+      - name: Lint man page and desktop entry
+        run: |
+          make man-lint
+          desktop-file-validate data/net.theesfeld.scratchbuf.desktop
+
+      - name: Verify staged Linux DESTDIR install
+        run: |
+          DESTDIR=/tmp/stage PREFIX=/usr/local make SCRATCHBUF_CORE_DIR="$PWD/external/scratchbuf-ios/Core" install
+          test -x /tmp/stage/usr/local/bin/scratch
+          test -f /tmp/stage/usr/local/share/man/man1/scratch.1
+          test -f /tmp/stage/usr/local/share/applications/net.theesfeld.scratchbuf.desktop
+          test -f /tmp/stage/usr/local/share/icons/hicolor/scalable/apps/net.theesfeld.scratchbuf.svg
+          test -f /tmp/stage/usr/local/share/icons/hicolor/symbolic/apps/net.theesfeld.scratchbuf-symbolic.svg
+          test -f /tmp/stage/usr/local/share/scratchbuf/config.ini.example
+          test -f /tmp/stage/usr/local/share/doc/scratchbuf/README.md
+          test -f /tmp/stage/usr/local/share/doc/scratchbuf/LICENSE
+          test -f /tmp/stage/usr/local/share/doc/scratchbuf/CHANGELOG.md
+          test -f /tmp/stage/usr/local/lib/systemd/user/scratchbuf.service

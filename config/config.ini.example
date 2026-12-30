@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Scratchbuf Linux Configuration (Strict INI)
+#
+# Copy to $XDG_CONFIG_HOME/scratchbuf/config.ini (default ~/.config/scratchbuf/config.ini)
+# or generate automatically with: scratch --init-config
+#
+# Precedence (lowest to highest):
+#   defaults -> $XDG_CONFIG_DIRS/scratchbuf/config.ini (rightmost first)
+#            -> $XDG_CONFIG_HOME/scratchbuf/config.ini
+#            -> SCRATCHBUF_* environment variables
+#            -> --config <path>
+#            -> CLI flags
+
+[theme]
+# Color preset: auto | daylight | tokyo-night | gruvbox | nord
+preset = auto
+# Pure #000000 canvas for dark themes (bool: true | false)
+oled_black = false
+# Editor font family (non-empty string)
+font_family = Intel One Mono
+# Editor font size in points (integer: 10..32)
+font_size = 14
+# Enable smooth UI transitions; also honors reduced-motion (bool: true | false)
+animate = true
+
+[window]
+# Presentation mode: dropdown | window
+mode = dropdown
+# Dropdown anchor edge: auto | top | bottom
+dropdown_edge = auto
+# Initial window width in pixels (integer: 340..2400)
+width = 480
+# Initial window height in pixels (integer: 280..1600)
+height = 560
+# Pressing Escape hides the dropdown window (bool: true | false)
+esc_hides = true
+# Start hidden in background daemon mode (bool: true | false)
+start_hidden = false
+
+[editor]
+# Formatting syntax mode: none | markdown | org
+format_mode = markdown
+# Live inline '=' math ghost answers (bool: true | false)
+inline_math = true
+# Unified '#' / '*' heading folding (bool: true | false)
+heading_folding = true
+# Smart list continuation and paired delimiters (bool: true | false)
+smart_typing = true
+# Insert a daily ISO-8601 date divider on first capture of the day (bool: true | false)
+daily_date_divider = false
+# Prepend quick captures to the top of the buffer instead of appending (bool: true | false)
+prepend_captures = false
+# Strip tracking parameters (utm_*, fbclid, etc.) when pasting URLs (bool: true | false)
+clean_tracking_links = false
+
+[hotkey]
+# Global toggle shortcut accelerator (GTK/XDG portal syntax)
+accelerator = <Super><Shift>s
+
+[sync]
+# Enable encrypted local peer-to-peer ScratchSync (bool: true | false)
+enabled = false
+# Human-readable peer device name (defaults to system hostname when omitted)
+# device_name = workstation
+# TCP listen port for ScratchSync Noise_IK transport (0 = ephemeral, or 1024..65535)
+listen_port = 41820
+# Discover peers on the local network via Avahi / mDNS (bool: true | false)
+mdns_enabled = true
+# Enable Bluetooth transport fallback when available (bool: true | false)
+bluetooth_enabled = false
+# Periodic automatic sync interval in seconds (integer: 5..3600)
+auto_sync_secs = 30

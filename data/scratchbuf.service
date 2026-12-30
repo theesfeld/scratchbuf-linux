@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
+
+[Unit]
+Description=Scratchbuf persistent Emacs *scratch* buffer daemon
+Documentation=man:scratch(1)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env scratch --daemon
+Restart=on-failure
+RestartSec=2s
+Slice=app-graphical.slice
+
+[Install]
+WantedBy=graphical-session.target

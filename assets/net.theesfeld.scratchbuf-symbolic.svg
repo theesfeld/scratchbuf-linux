@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+<!-- Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net> -->
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="Scratchbuf symbolic icon">
+  <g fill="currentColor">
+    <!-- Left semicolon (pixel-snapped) -->
+    <rect x="4" y="3" width="3" height="3" rx="1"/>
+    <path d="M4 9h3v3l-2 2H3v-1l1-1H4V9z"/>
+    <!-- Right semicolon (pixel-snapped) -->
+    <rect x="10" y="3" width="3" height="3" rx="1"/>
+    <path d="M10 9h3v3l-2 2H9v-1l1-1h0V9z"/>
+  </g>
+</svg>
