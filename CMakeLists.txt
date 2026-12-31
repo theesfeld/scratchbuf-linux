@@ -55,13 +55,12 @@ if(SCRATCHBUF_CORE_LIB AND EXISTS "${SCRATCHBUF_CORE_LIB}")
     set(_SCRATCHBUF_CORE_ARCHIVE "${SCRATCHBUF_CORE_LIB}")
 elseif(EXISTS "${SCRATCHBUF_CORE_DIR}/scratchbuf-core/Cargo.toml")
     set(_SCRATCHBUF_CORE_ARCHIVE "${SCRATCHBUF_CORE_DIR}/scratchbuf-core/target/release/libscratchbuf_core.a")
-    add_custom_command(
-        OUTPUT "${_SCRATCHBUF_CORE_ARCHIVE}"
+    add_custom_target(rust_scratchbuf_core
         COMMAND cargo build --release --manifest-path "${SCRATCHBUF_CORE_DIR}/scratchbuf-core/Cargo.toml"
         WORKING_DIRECTORY "${SCRATCHBUF_CORE_DIR}/scratchbuf-core"
+        BYPRODUCTS "${_SCRATCHBUF_CORE_ARCHIVE}"
         COMMENT "Building Rust libscratchbuf_core.a"
     )
-    add_custom_target(rust_scratchbuf_core DEPENDS "${_SCRATCHBUF_CORE_ARCHIVE}")
 endif()
 
 # Shared Rust scratchbuf-sync static library
@@ -70,13 +69,12 @@ if(SCRATCHBUF_SYNC_LIB AND EXISTS "${SCRATCHBUF_SYNC_LIB}")
     set(_SCRATCHBUF_SYNC_ARCHIVE "${SCRATCHBUF_SYNC_LIB}")
 elseif(EXISTS "${SCRATCHBUF_CORE_DIR}/scratchbuf-sync/Cargo.toml")
     set(_SCRATCHBUF_SYNC_ARCHIVE "${SCRATCHBUF_CORE_DIR}/scratchbuf-sync/target/release/libscratchbuf_sync.a")
-    add_custom_command(
-        OUTPUT "${_SCRATCHBUF_SYNC_ARCHIVE}"
+    add_custom_target(rust_scratchbuf_sync
         COMMAND cargo build --release --manifest-path "${SCRATCHBUF_CORE_DIR}/scratchbuf-sync/Cargo.toml"
         WORKING_DIRECTORY "${SCRATCHBUF_CORE_DIR}/scratchbuf-sync"
+        BYPRODUCTS "${_SCRATCHBUF_SYNC_ARCHIVE}"
         COMMENT "Building Rust libscratchbuf_sync.a"
     )
-    add_custom_target(rust_scratchbuf_sync DEPENDS "${_SCRATCHBUF_SYNC_ARCHIVE}")
 endif()
 
 # Foundation library (XDG Base Directory Spec, Strict INI Config, WCAG 2.2 AA Themes)
