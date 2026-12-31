@@ -174,7 +174,7 @@ static bool font_family_is_css_safe(const char *font_family) {
     }
     for (size_t i = 0U; i < len; ++i) {
         const unsigned char ch = (unsigned char)font_family[i];
-        if (ch < 0x20U || ch == 0x7FU || ch == '"' || ch == '\'' || ch == ';' || ch == '{' || ch == '}') {
+        if (ch < 0x20U || ch == 0x7FU || ch == '"' || ch == '\'' || ch == ';' || ch == '{' || ch == '}' || ch == '\\') {
             return false;
         }
     }

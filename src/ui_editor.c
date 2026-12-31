@@ -37,6 +37,13 @@ typedef struct {
     int end_char;
 } search_span_t;
 
+typedef struct {
+    GdkRGBA bg;
+    GdkRGBA border;
+    GdkRGBA fg;
+    GdkRGBA opaque_bg;
+} cached_pill_colors_t;
+
 struct scratch_editor {
     GtkWidget *root_box;
     GtkWidget *find_revealer;
@@ -59,6 +66,11 @@ struct scratch_editor {
     GtkTextTag *tag_folded;
     GtkTextTag *tag_search_match;
     GtkTextTag *tag_search_current;
+    uint32_t applied_tag_mask;
+
+    cached_pill_colors_t ghost_colors;
+    cached_pill_colors_t fold_colors;
+    PangoFontDescription *pill_font_desc;
 
     scratch_config_t cfg;
     scratch_palette_t palette;
@@ -272,6 +284,35 @@ static void style_org_and_math_tags(scratch_editor_t *ed, const scratch_palette_
     g_object_set(ed->span_tags[SCRATCH_SPAN_MATH_ASSIGNMENT], "weight", PANGO_WEIGHT_SEMIBOLD, NULL);
 }
 
+static void cache_pill_colors(scratch_editor_t *ed, const scratch_palette_t *p) {
+    assert(ed != NULL);
+    assert(p != NULL);
+
+    (void)gdk_rgba_parse(&ed->ghost_colors.bg, p->ghost_bg);
+    (void)gdk_rgba_parse(&ed->ghost_colors.border, p->ghost_border);
+    (void)gdk_rgba_parse(&ed->ghost_colors.fg, p->ghost_fg);
+    (void)gdk_rgba_parse(&ed->ghost_colors.opaque_bg, p->bg_elevated);
+
+    (void)gdk_rgba_parse(&ed->fold_colors.bg, p->bg_code_pill);
+    (void)gdk_rgba_parse(&ed->fold_colors.border, p->border_subtle);
+    (void)gdk_rgba_parse(&ed->fold_colors.fg, p->fg_secondary);
+    (void)gdk_rgba_parse(&ed->fold_colors.opaque_bg, p->bg_elevated);
+}
+
+static void rebuild_pill_font_desc(scratch_editor_t *ed) {
+    assert(ed != NULL);
+    assert(ed->cfg.theme_font_size >= SCRATCH_FONT_SIZE_MIN);
+
+    if (ed->pill_font_desc != NULL) {
+        pango_font_description_free(ed->pill_font_desc);
+        ed->pill_font_desc = NULL;
+    }
+    char font_desc_str[160];
+    const int pill_pt = (ed->cfg.theme_font_size > 11) ? (ed->cfg.theme_font_size - 1) : 10;
+    (void)snprintf(font_desc_str, sizeof(font_desc_str), "%s %d", ed->cfg.theme_font_family, pill_pt);
+    ed->pill_font_desc = pango_font_description_from_string(font_desc_str);
+}
+
 /* =========================== Folding State =========================== */
 
 static bool is_fingerprint_folded(const scratch_editor_t *ed, const char *fp) {
@@ -311,6 +352,30 @@ static void toggle_fingerprint_fold(scratch_editor_t *ed, const char *fp) {
     }
 }
 
+static void prune_stale_folded_fps(scratch_editor_t *ed, uint32_t heading_limit) {
+    assert(ed != NULL);
+    assert(ed->folded_count <= SCRATCH_MAX_FOLDED_HEADINGS);
+
+    size_t write_idx = 0U;
+    for (size_t f = 0U; f < ed->folded_count && f < SCRATCH_MAX_FOLDED_HEADINGS; ++f) {
+        bool still_exists = false;
+        for (uint32_t i = 0U; i < heading_limit; ++i) {
+            const char *hfp = ed->analysis.headings[i].fingerprint;
+            if (hfp != NULL && strncmp(ed->folded_fps[f], hfp, SCRATCH_FP_MAX) == 0) {
+                still_exists = true;
+                break;
+            }
+        }
+        if (still_exists) {
+            if (write_idx != f) {
+                memcpy(ed->folded_fps[write_idx], ed->folded_fps[f], SCRATCH_FP_MAX);
+            }
+            write_idx++;
+        }
+    }
+    ed->folded_count = write_idx;
+}
+
 static void apply_folds(scratch_editor_t *ed) {
     assert(ed != NULL);
     assert(ed->buffer != NULL);
@@ -320,13 +385,19 @@ static void apply_folds(scratch_editor_t *ed) {
     gtk_text_buffer_get_bounds(ed->buffer, &all_start, &all_end);
     gtk_text_buffer_remove_tag(ed->buffer, ed->tag_folded, &all_start, &all_end);
 
-    if (!ed->cfg.editor_heading_folding || ed->analysis.headings == NULL) {
+    if (!ed->cfg.editor_heading_folding) {
+        return;
+    }
+    if (ed->analysis.headings == NULL || ed->analysis.heading_count == 0U) {
+        ed->folded_count = 0U;
         return;
     }
 
     const uint32_t limit = (ed->analysis.heading_count < 5000U)
         ? ed->analysis.heading_count
         : 5000U;
+    prune_stale_folded_fps(ed, limit);
+
     for (uint32_t i = 0U; i < limit; ++i) {
         const scratch_heading_t *h = &ed->analysis.headings[i];
         if (h->subtree_utf16_len == 0U || !is_fingerprint_folded(ed, h->fingerprint)) {
@@ -336,9 +407,9 @@ static void apply_folds(scratch_editor_t *ed) {
         const int e_off = map_u16_to_char(ed, h->subtree_utf16_start + h->subtree_utf16_len);
         if (e_off > s_off) {
             GtkTextIter s_it;
-            GtkTextIter e_it;
             gtk_text_buffer_get_iter_at_offset(ed->buffer, &s_it, s_off);
-            gtk_text_buffer_get_iter_at_offset(ed->buffer, &e_it, e_off);
+            GtkTextIter e_it = s_it;
+            (void)gtk_text_iter_forward_chars(&e_it, e_off - s_off);
             gtk_text_buffer_apply_tag(ed->buffer, ed->tag_folded, &s_it, &e_it);
         }
     }
@@ -374,13 +445,18 @@ static void apply_analysis_tags(scratch_editor_t *ed) {
     GtkTextIter all_end;
     gtk_text_buffer_get_bounds(ed->buffer, &all_start, &all_end);
     for (size_t t = 0U; t < SCRATCH_SPAN_COUNT; ++t) {
-        gtk_text_buffer_remove_tag(ed->buffer, ed->span_tags[t], &all_start, &all_end);
+        if ((ed->applied_tag_mask & (1U << t)) != 0U) {
+            gtk_text_buffer_remove_tag(ed->buffer, ed->span_tags[t], &all_start, &all_end);
+        }
     }
+    ed->applied_tag_mask = 0U;
 
     if (ed->analysis.spans == NULL) {
         return;
     }
 
+    GtkTextIter walk_it = all_start;
+    int walk_off = 0;
     const uint32_t limit = (ed->analysis.span_count < 50000U)
         ? ed->analysis.span_count
         : 50000U;
@@ -392,13 +468,22 @@ static void apply_analysis_tags(scratch_editor_t *ed) {
         }
         const int s_off = map_u16_to_char(ed, sp->utf16_start);
         const int e_off = map_u16_to_char(ed, sp->utf16_start + sp->utf16_len);
-        if (e_off > s_off) {
-            GtkTextIter s_it;
-            GtkTextIter e_it;
-            gtk_text_buffer_get_iter_at_offset(ed->buffer, &s_it, s_off);
-            gtk_text_buffer_get_iter_at_offset(ed->buffer, &e_it, e_off);
-            gtk_text_buffer_apply_tag(ed->buffer, ed->span_tags[k], &s_it, &e_it);
+        if (e_off <= s_off) {
+            continue;
         }
+        if (s_off >= walk_off) {
+            if (s_off > walk_off) {
+                (void)gtk_text_iter_forward_chars(&walk_it, s_off - walk_off);
+                walk_off = s_off;
+            }
+        } else {
+            gtk_text_buffer_get_iter_at_offset(ed->buffer, &walk_it, s_off);
+            walk_off = s_off;
+        }
+        GtkTextIter e_it = walk_it;
+        (void)gtk_text_iter_forward_chars(&e_it, e_off - s_off);
+        gtk_text_buffer_apply_tag(ed->buffer, ed->span_tags[k], &walk_it, &e_it);
+        ed->applied_tag_mask |= (1U << k);
     }
 }
 
@@ -410,6 +495,11 @@ void scratch_editor_reanalyze_now(scratch_editor_t *ed) {
     }
     assert(ed != NULL);
     assert(ed->buffer != NULL);
+
+    if (ed->analyze_timer_id != 0U) {
+        g_source_remove(ed->analyze_timer_id);
+        ed->analyze_timer_id = 0U;
+    }
 
     GtkTextIter start;
     GtkTextIter end;
@@ -433,7 +523,18 @@ void scratch_editor_reanalyze_now(scratch_editor_t *ed) {
     if (gtk_revealer_get_reveal_child(GTK_REVEALER(ed->find_revealer)) != FALSE) {
         run_find_update(ed);
     }
-    gtk_widget_queue_draw(ed->ghost_area);
+    if (ed->ghost_area != NULL) {
+        gtk_widget_queue_draw(ed->ghost_area);
+    }
+}
+
+static void ensure_analysis_fresh(scratch_editor_t *ed) {
+    assert(ed != NULL);
+    assert(ed->buffer != NULL);
+
+    if (ed->analyze_timer_id != 0U) {
+        scratch_editor_reanalyze_now(ed);
+    }
 }
 
 static gboolean on_analyze_timeout(gpointer data) {
@@ -538,7 +639,9 @@ static void draw_math_ghosts(
     cairo_t *cr,
     PangoLayout *layout,
     int area_w,
-    int area_h
+    int area_h,
+    uint32_t vis_top,
+    uint32_t vis_bot
 ) {
     assert(ed != NULL);
     assert(cr != NULL);
@@ -547,12 +650,13 @@ static void draw_math_ghosts(
         return;
     }
 
-    pill_style_t st = {0};
-    st.area_w = area_w;
-    (void)gdk_rgba_parse(&st.bg, ed->palette.ghost_bg);
-    (void)gdk_rgba_parse(&st.border, ed->palette.ghost_border);
-    (void)gdk_rgba_parse(&st.fg, ed->palette.ghost_fg);
-    (void)gdk_rgba_parse(&st.opaque_bg, ed->palette.bg_elevated);
+    const pill_style_t st = {
+        ed->ghost_colors.bg,
+        ed->ghost_colors.border,
+        ed->ghost_colors.fg,
+        ed->ghost_colors.opaque_bg,
+        area_w
+    };
 
     PangoAttrList *attrs = pango_attr_list_new();
     pango_attr_list_insert(attrs, pango_attr_font_features_new("tnum=1, zero=1"));
@@ -563,7 +667,7 @@ static void draw_math_ghosts(
         : SCRATCH_MAX_GHOSTS_DRAWN;
     for (uint32_t i = 0U; i < limit; ++i) {
         const scratch_math_ghost_t *g = &ed->analysis.ghosts[i];
-        if (g->result == NULL || g->result[0] == '\0') {
+        if (g->line < vis_top || g->line > vis_bot || g->result == NULL || g->result[0] == '\0') {
             continue;
         }
         const int end_off = map_u16_to_char(ed, g->utf16_offset + g->utf16_replace_len);
@@ -599,7 +703,9 @@ static void draw_folded_badges(
     cairo_t *cr,
     PangoLayout *layout,
     int area_w,
-    int area_h
+    int area_h,
+    uint32_t vis_top,
+    uint32_t vis_bot
 ) {
     assert(ed != NULL);
     assert(cr != NULL);
@@ -608,19 +714,21 @@ static void draw_folded_badges(
         return;
     }
 
-    pill_style_t st = {0};
-    st.area_w = area_w;
-    (void)gdk_rgba_parse(&st.bg, ed->palette.bg_code_pill);
-    (void)gdk_rgba_parse(&st.border, ed->palette.border_subtle);
-    (void)gdk_rgba_parse(&st.fg, ed->palette.fg_secondary);
-    (void)gdk_rgba_parse(&st.opaque_bg, ed->palette.bg_elevated);
+    const pill_style_t st = {
+        ed->fold_colors.bg,
+        ed->fold_colors.border,
+        ed->fold_colors.fg,
+        ed->fold_colors.opaque_bg,
+        area_w
+    };
 
     const uint32_t limit = (ed->analysis.heading_count < SCRATCH_MAX_GHOSTS_DRAWN)
         ? ed->analysis.heading_count
         : SCRATCH_MAX_GHOSTS_DRAWN;
     for (uint32_t i = 0U; i < limit; ++i) {
         const scratch_heading_t *h = &ed->analysis.headings[i];
-        if (h->subtree_utf16_len == 0U || !is_fingerprint_folded(ed, h->fingerprint)) {
+        if (h->line < vis_top || h->line > vis_bot ||
+            h->subtree_utf16_len == 0U || !is_fingerprint_folded(ed, h->fingerprint)) {
             continue;
         }
         const int end_off = map_u16_to_char(ed, h->line_utf16_start + h->line_utf16_len);
@@ -653,17 +761,32 @@ static void on_ghost_area_draw(
     assert(ed != NULL);
     assert(cr != NULL);
 
+    if (ed->text_view == NULL || width <= 0 || height <= 0) {
+        return;
+    }
+
+    GdkRectangle vis = {0};
+    gtk_text_view_get_visible_rect(GTK_TEXT_VIEW(ed->text_view), &vis);
+    if (vis.height <= 0) {
+        return;
+    }
+    GtkTextIter top_it;
+    GtkTextIter bot_it;
+    gtk_text_view_get_line_at_y(GTK_TEXT_VIEW(ed->text_view), &top_it, vis.y, NULL);
+    gtk_text_view_get_line_at_y(GTK_TEXT_VIEW(ed->text_view), &bot_it, vis.y + vis.height, NULL);
+    const int top_l = gtk_text_iter_get_line(&top_it);
+    const int bot_l = gtk_text_iter_get_line(&bot_it);
+    const uint32_t vis_top = (top_l > 0) ? (uint32_t)top_l : 0U;
+    const uint32_t vis_bot = (bot_l >= 0) ? ((uint32_t)bot_l + 1U) : 1U;
+
     PangoLayout *layout = pango_cairo_create_layout(cr);
-    char font_desc_str[160];
-    const int pill_pt = (ed->cfg.theme_font_size > 11) ? (ed->cfg.theme_font_size - 1) : 10;
-    (void)snprintf(font_desc_str, sizeof(font_desc_str), "%s %d", ed->cfg.theme_font_family, pill_pt);
-    PangoFontDescription *desc = pango_font_description_from_string(font_desc_str);
-    pango_layout_set_font_description(layout, desc);
+    if (ed->pill_font_desc != NULL) {
+        pango_layout_set_font_description(layout, ed->pill_font_desc);
+    }
 
-    draw_math_ghosts(ed, cr, layout, width, height);
-    draw_folded_badges(ed, cr, layout, width, height);
+    draw_math_ghosts(ed, cr, layout, width, height, vis_top, vis_bot);
+    draw_folded_badges(ed, cr, layout, width, height, vis_top, vis_bot);
 
-    pango_font_description_free(desc);
     g_object_unref(layout);
 }
 
@@ -671,9 +794,11 @@ static void on_scroll_changed(GtkAdjustment *adj, gpointer user_data) {
     (void)adj;
     scratch_editor_t *ed = (scratch_editor_t *)user_data;
     assert(ed != NULL);
-    assert(ed->ghost_area != NULL);
+    assert(ed->buffer != NULL);
 
-    gtk_widget_queue_draw(ed->ghost_area);
+    if (ed->ghost_area != NULL) {
+        gtk_widget_queue_draw(ed->ghost_area);
+    }
 }
 
 /* =========================== Interactive Editing =========================== */
@@ -682,13 +807,18 @@ static bool try_commit_math_ghost(scratch_editor_t *ed, bool append_newline) {
     assert(ed != NULL);
     assert(ed->buffer != NULL);
 
-    if (!ed->cfg.editor_inline_math || ed->analysis.ghosts == NULL) {
+    if (!ed->cfg.editor_inline_math) {
+        return false;
+    }
+    ensure_analysis_fresh(ed);
+    if (ed->analysis.ghosts == NULL) {
         return false;
     }
 
     GtkTextIter cursor;
     gtk_text_buffer_get_iter_at_mark(ed->buffer, &cursor, gtk_text_buffer_get_insert(ed->buffer));
     const uint32_t cur_line = (uint32_t)gtk_text_iter_get_line(&cursor);
+    const int cur_off = gtk_text_iter_get_offset(&cursor);
 
     const uint32_t limit = (ed->analysis.ghost_count < SCRATCH_MAX_GHOSTS_DRAWN)
         ? ed->analysis.ghost_count
@@ -700,6 +830,9 @@ static bool try_commit_math_ghost(scratch_editor_t *ed, bool append_newline) {
         }
         const int s_off = map_u16_to_char(ed, g->utf16_offset);
         const int e_off = map_u16_to_char(ed, g->utf16_offset + g->utf16_replace_len);
+        if (cur_off < s_off || cur_off > e_off) {
+            continue;
+        }
 
         GtkTextIter s_it;
         GtkTextIter e_it;
@@ -725,7 +858,13 @@ static bool try_commit_math_ghost(scratch_editor_t *ed, bool append_newline) {
     return false;
 }
 
-static bool compute_smart_list_prefix(const char *line, char *out_prefix, size_t out_cap, bool *is_empty_item) {
+static bool compute_smart_list_prefix(
+    const char *line,
+    scratch_format_mode_t fmt_mode,
+    char *out_prefix,
+    size_t out_cap,
+    bool *is_empty_item
+) {
     assert(line != NULL);
     assert(out_prefix != NULL);
     assert(is_empty_item != NULL);
@@ -741,7 +880,8 @@ static bool compute_smart_list_prefix(const char *line, char *out_prefix, size_t
         (void)snprintf(out_prefix, out_cap, "%.*s- [ ] ", (int)indent, line);
         return true;
     }
-    if ((p[0] == '-' || p[0] == '*') && p[1] == ' ') {
+    const bool is_org_h1 = (fmt_mode == SCRATCH_FORMAT_ORG && indent == 0U && p[0] == '*');
+    if (!is_org_h1 && (p[0] == '-' || p[0] == '*') && p[1] == ' ') {
         *is_empty_item = (p[2] == '\0');
         (void)snprintf(out_prefix, out_cap, "%.*s%c ", (int)indent, line, p[0]);
         return true;
@@ -759,6 +899,30 @@ static bool compute_smart_list_prefix(const char *line, char *out_prefix, size_t
         return true;
     }
     return false;
+}
+
+static bool line_tail_is_blank(GtkTextBuffer *buf, const GtkTextIter *cursor) {
+    assert(buf != NULL);
+    assert(cursor != NULL);
+
+    GtkTextIter line_end = *cursor;
+    if (gtk_text_iter_ends_line(&line_end) == FALSE) {
+        (void)gtk_text_iter_forward_to_line_end(&line_end);
+    }
+    char *after = gtk_text_buffer_get_text(buf, cursor, &line_end, FALSE);
+    if (after == NULL) {
+        return true;
+    }
+    bool blank = true;
+    const size_t alen = strnlen(after, SCRATCH_MAX_LINE_SCAN);
+    for (size_t i = 0U; i < alen; ++i) {
+        if (after[i] != ' ' && after[i] != '\t' && after[i] != '\r') {
+            blank = false;
+            break;
+        }
+    }
+    g_free(after);
+    return blank;
 }
 
 static bool try_smart_enter(scratch_editor_t *ed) {
@@ -781,10 +945,16 @@ static bool try_smart_enter(scratch_editor_t *ed) {
 
     char prefix[128];
     bool is_empty_item = false;
-    const bool matched = compute_smart_list_prefix(before, prefix, sizeof(prefix), &is_empty_item);
+    const bool matched = compute_smart_list_prefix(
+        before, ed->cfg.editor_format_mode, prefix, sizeof(prefix), &is_empty_item
+    );
     g_free(before);
     if (!matched) {
         return false;
+    }
+
+    if (is_empty_item && !line_tail_is_blank(ed->buffer, &cursor)) {
+        is_empty_item = false;
     }
 
     gtk_text_buffer_begin_user_action(ed->buffer);
@@ -834,6 +1004,7 @@ static bool try_toggle_checkbox_at_offset(scratch_editor_t *ed, int click_off) {
     assert(ed != NULL);
     assert(ed->buffer != NULL);
 
+    ensure_analysis_fresh(ed);
     if (ed->analysis.checkboxes == NULL) {
         return false;
     }
@@ -868,7 +1039,11 @@ static bool try_toggle_heading_at_offset(scratch_editor_t *ed, int click_off) {
     assert(ed != NULL);
     assert(ed->buffer != NULL);
 
-    if (!ed->cfg.editor_heading_folding || ed->analysis.headings == NULL) {
+    if (!ed->cfg.editor_heading_folding) {
+        return false;
+    }
+    ensure_analysis_fresh(ed);
+    if (ed->analysis.headings == NULL) {
         return false;
     }
     const uint32_t limit = (ed->analysis.heading_count < 5000U)
@@ -881,7 +1056,9 @@ static bool try_toggle_heading_at_offset(scratch_editor_t *ed, int click_off) {
         if (click_off >= s_off && click_off < g_end && h->subtree_utf16_len > 0U) {
             toggle_fingerprint_fold(ed, h->fingerprint);
             apply_folds(ed);
-            gtk_widget_queue_draw(ed->ghost_area);
+            if (ed->ghost_area != NULL) {
+                gtk_widget_queue_draw(ed->ghost_area);
+            }
             return true;
         }
     }
@@ -901,6 +1078,9 @@ static void on_editor_click_released(
     assert(ed->text_view != NULL);
 
     if (n_press != 1) {
+        return;
+    }
+    if (gtk_text_buffer_get_has_selection(ed->buffer) != FALSE) {
         return;
     }
     int bx = 0;
@@ -927,6 +1107,7 @@ static void on_buffer_changed(GtkTextBuffer *buf, gpointer user_data) {
     scratch_editor_t *ed = (scratch_editor_t *)user_data;
     assert(ed != NULL);
     assert(buf == ed->buffer);
+    (void)buf;
 
     update_empty_hint(ed);
     schedule_reanalyze(ed);
@@ -934,14 +1115,7 @@ static void on_buffer_changed(GtkTextBuffer *buf, gpointer user_data) {
     if (ed->suppress_notify || ed->on_changed == NULL) {
         return;
     }
-    GtkTextIter start;
-    GtkTextIter end;
-    gtk_text_buffer_get_bounds(buf, &start, &end);
-    char *text = gtk_text_buffer_get_text(buf, &start, &end, TRUE);
-    if (text != NULL) {
-        ed->on_changed(text, strlen(text), ed->user_data);
-        g_free(text);
-    }
+    ed->on_changed(ed->user_data);
 }
 
 /* =========================== Find & Occur Bar =========================== */
@@ -1369,22 +1543,48 @@ static void populate_jump_heading_rows(scratch_editor_t *ed, GtkWidget *list, ui
     }
 }
 
+static void position_jump_popover(scratch_editor_t *ed, GtkWidget *relative_to) {
+    assert(ed != NULL);
+    assert(ed->jump_popover != NULL);
+
+    GdkRectangle rect = { 0, 0, 1, 1 };
+    graphene_rect_t bounds;
+    if (relative_to != NULL &&
+        gtk_widget_compute_bounds(relative_to, ed->root_box, &bounds) != FALSE) {
+        rect.x = (int)floorf(bounds.origin.x);
+        rect.y = (bounds.origin.y < 0.0F) ? 0 : (int)floorf(bounds.origin.y);
+        rect.width = (int)ceilf(fmaxf(1.0F, bounds.size.width));
+        rect.height = (bounds.origin.y < 0.0F) ? 1 : (int)ceilf(fmaxf(1.0F, bounds.size.height));
+    } else {
+        const int root_w = gtk_widget_get_width(ed->root_box);
+        rect.x = (root_w > 24) ? (root_w - 24) : 0;
+        rect.y = 0;
+        rect.width = 1;
+        rect.height = 1;
+    }
+    gtk_popover_set_pointing_to(GTK_POPOVER(ed->jump_popover), &rect);
+}
+
 void scratch_editor_show_jump_popover(scratch_editor_t *ed, GtkWidget *relative_to) {
     if (ed == NULL) {
         return;
     }
     assert(ed != NULL);
-    assert(ed->text_view != NULL);
+    assert(ed->root_box != NULL);
+
+    ensure_analysis_fresh(ed);
 
     if (ed->jump_popover != NULL) {
-        gtk_widget_unparent(ed->jump_popover);
+        if (gtk_widget_get_parent(ed->jump_popover) != NULL) {
+            gtk_widget_unparent(ed->jump_popover);
+        }
         ed->jump_popover = NULL;
     }
 
-    GtkWidget *anchor = (relative_to != NULL) ? relative_to : ed->text_view;
     ed->jump_popover = gtk_popover_new();
-    gtk_widget_set_parent(ed->jump_popover, anchor);
+    gtk_widget_set_parent(ed->jump_popover, ed->root_box);
     gtk_widget_set_size_request(ed->jump_popover, 280, -1);
+    position_jump_popover(ed, relative_to);
 
     const uint32_t limit = (ed->analysis.heading_count < 256U) ? ed->analysis.heading_count : 256U;
     if (limit == 0U || ed->analysis.headings == NULL) {
@@ -1415,6 +1615,24 @@ void scratch_editor_show_jump_popover(scratch_editor_t *ed, GtkWidget *relative_
 }
 
 /* =========================== Public API =========================== */
+
+static void on_root_box_destroy(GtkWidget *widget, gpointer user_data) {
+    (void)widget;
+    scratch_editor_t *ed = (scratch_editor_t *)user_data;
+    assert(ed != NULL);
+    assert(ed->folded_count <= SCRATCH_MAX_FOLDED_HEADINGS);
+
+    if (ed->ghost_area != NULL) {
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ed->ghost_area), NULL, NULL, NULL);
+        ed->ghost_area = NULL;
+    }
+    if (ed->jump_popover != NULL) {
+        if (gtk_widget_get_parent(ed->jump_popover) != NULL) {
+            gtk_widget_unparent(ed->jump_popover);
+        }
+        ed->jump_popover = NULL;
+    }
+}
 
 static void build_editor_overlays(scratch_editor_t *ed) {
     assert(ed != NULL);
@@ -1519,9 +1737,11 @@ scratch_editor_t *scratch_editor_new(
     ed->root_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(ed->root_box, TRUE);
     gtk_widget_set_hexpand(ed->root_box, TRUE);
+    g_signal_connect(ed->root_box, "destroy", G_CALLBACK(on_root_box_destroy), ed);
 
     build_find_bar(ed);
     build_editor_canvas(ed);
+    rebuild_pill_font_desc(ed);
     scratch_editor_set_animate(ed, cfg->theme_animate);
     scratch_editor_apply_theme(ed, palette);
     update_empty_hint(ed);
@@ -1540,9 +1760,19 @@ void scratch_editor_destroy(scratch_editor_t *ed) {
         g_source_remove(ed->analyze_timer_id);
         ed->analyze_timer_id = 0U;
     }
+    if (ed->ghost_area != NULL) {
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(ed->ghost_area), NULL, NULL, NULL);
+        ed->ghost_area = NULL;
+    }
     if (ed->jump_popover != NULL) {
-        gtk_widget_unparent(ed->jump_popover);
+        if (gtk_widget_get_parent(ed->jump_popover) != NULL) {
+            gtk_widget_unparent(ed->jump_popover);
+        }
         ed->jump_popover = NULL;
+    }
+    if (ed->pill_font_desc != NULL) {
+        pango_font_description_free(ed->pill_font_desc);
+        ed->pill_font_desc = NULL;
     }
     scratch_analysis_free(&ed->analysis);
     free(ed->u16_to_char);
@@ -1574,6 +1804,15 @@ void scratch_editor_set_text(
     assert(ed != NULL);
     assert(ed->buffer != NULL);
 
+    GtkTextIter cur_it;
+    gtk_text_buffer_get_iter_at_mark(ed->buffer, &cur_it, gtk_text_buffer_get_insert(ed->buffer));
+    const int saved_cursor = gtk_text_iter_get_offset(&cur_it);
+
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(ed->scrolled));
+    GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(ed->scrolled));
+    const double saved_v = (vadj != NULL) ? gtk_adjustment_get_value(vadj) : 0.0;
+    const double saved_h = (hadj != NULL) ? gtk_adjustment_get_value(hadj) : 0.0;
+
     const bool prev_suppress = ed->suppress_notify;
     ed->suppress_notify = !notify_changed;
     if (text != NULL && len > 0U) {
@@ -1582,7 +1821,26 @@ void scratch_editor_set_text(
         gtk_text_buffer_set_text(ed->buffer, "", 0);
     }
     ed->suppress_notify = prev_suppress;
+
+    const int new_chars = gtk_text_buffer_get_char_count(ed->buffer);
+    const int clamped_cursor = (saved_cursor < 0) ? 0
+        : ((saved_cursor > new_chars) ? new_chars : saved_cursor);
+    GtkTextIter restore_it;
+    gtk_text_buffer_get_iter_at_offset(ed->buffer, &restore_it, clamped_cursor);
+    gtk_text_buffer_place_cursor(ed->buffer, &restore_it);
+
     scratch_editor_reanalyze_now(ed);
+
+    if (vadj != NULL) {
+        const double vmin = gtk_adjustment_get_lower(vadj);
+        const double vmax = fmax(vmin, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
+        gtk_adjustment_set_value(vadj, fmin(fmax(saved_v, vmin), vmax));
+    }
+    if (hadj != NULL) {
+        const double hmin = gtk_adjustment_get_lower(hadj);
+        const double hmax = fmax(hmin, gtk_adjustment_get_upper(hadj) - gtk_adjustment_get_page_size(hadj));
+        gtk_adjustment_set_value(hadj, fmin(fmax(saved_h, hmin), hmax));
+    }
 }
 
 char *scratch_editor_dup_text(scratch_editor_t *ed, size_t *out_len) {
@@ -1626,12 +1884,15 @@ void scratch_editor_apply_theme(
     ed->palette = *palette;
     style_markdown_tags(ed, palette);
     style_org_and_math_tags(ed, palette);
+    cache_pill_colors(ed, palette);
 
     set_tag_rgba(ed->tag_search_match, "background-rgba", palette->ghost_bg);
     set_tag_rgba(ed->tag_search_current, "background-rgba", palette->accent);
     set_tag_rgba(ed->tag_search_current, "foreground-rgba", palette->bg_canvas);
 
-    gtk_widget_queue_draw(ed->ghost_area);
+    if (ed->ghost_area != NULL) {
+        gtk_widget_queue_draw(ed->ghost_area);
+    }
 }
 
 void scratch_editor_set_animate(scratch_editor_t *ed, bool animate) {
@@ -1664,6 +1925,7 @@ void scratch_editor_apply_config(
     assert(cfg != NULL);
 
     ed->cfg = *cfg;
+    rebuild_pill_font_desc(ed);
     if (!ed->cfg.editor_heading_folding) {
         ed->folded_count = 0U;
     }
@@ -1707,11 +1969,16 @@ bool scratch_editor_dismiss_overlays(scratch_editor_t *ed) {
 }
 
 void scratch_editor_toggle_fold_at_cursor(scratch_editor_t *ed) {
-    if (ed == NULL || !ed->cfg.editor_heading_folding || ed->analysis.headings == NULL) {
+    if (ed == NULL || !ed->cfg.editor_heading_folding) {
         return;
     }
     assert(ed != NULL);
     assert(ed->buffer != NULL);
+
+    ensure_analysis_fresh(ed);
+    if (ed->analysis.headings == NULL) {
+        return;
+    }
 
     GtkTextIter cursor;
     gtk_text_buffer_get_iter_at_mark(ed->buffer, &cursor, gtk_text_buffer_get_insert(ed->buffer));
@@ -1729,8 +1996,15 @@ void scratch_editor_toggle_fold_at_cursor(scratch_editor_t *ed) {
     }
     if (best != NULL) {
         toggle_fingerprint_fold(ed, best->fingerprint);
+        if (is_fingerprint_folded(ed, best->fingerprint) && cur_line > best->line) {
+            GtkTextIter head_it;
+            gtk_text_buffer_get_iter_at_line(ed->buffer, &head_it, (int)best->line);
+            gtk_text_buffer_place_cursor(ed->buffer, &head_it);
+        }
         apply_folds(ed);
-        gtk_widget_queue_draw(ed->ghost_area);
+        if (ed->ghost_area != NULL) {
+            gtk_widget_queue_draw(ed->ghost_area);
+        }
     }
 }
 
@@ -1741,6 +2015,7 @@ void scratch_editor_fold_all(scratch_editor_t *ed, bool fold) {
     assert(ed != NULL);
     assert(ed->buffer != NULL);
 
+    ensure_analysis_fresh(ed);
     ed->folded_count = 0U;
     if (fold && ed->cfg.editor_heading_folding && ed->analysis.headings != NULL) {
         const uint32_t limit = (ed->analysis.heading_count < SCRATCH_MAX_FOLDED_HEADINGS)
@@ -1755,7 +2030,9 @@ void scratch_editor_fold_all(scratch_editor_t *ed, bool fold) {
         }
     }
     apply_folds(ed);
-    gtk_widget_queue_draw(ed->ghost_area);
+    if (ed->ghost_area != NULL) {
+        gtk_widget_queue_draw(ed->ghost_area);
+    }
 }
 
 void scratch_editor_focus(scratch_editor_t *ed) {

@@ -20,6 +20,7 @@
 #define SCRATCH_LS_EDGE_TOP 2
 #define SCRATCH_LS_EDGE_BOTTOM 3
 #define SCRATCH_LS_KB_ON_DEMAND 2
+#define SCRATCH_MAX_MONITORS 32U
 
 static bool load_symbol(void *handle, const char *name, void *dst, size_t dst_size) {
     assert(handle != NULL);
@@ -77,9 +78,11 @@ void scratch_window_platform_cleanup(scratch_window_platform_t *plat) {
     }
     assert(plat != NULL);
 
-    if (plat->dl_handle != NULL) {
-        (void)dlclose(plat->dl_handle);
-    }
+    /*
+     * Intentionally do NOT dlclose(libgtk4-layer-shell.so.0): GTK4/Wayland
+     * retains GType and surface hooks inside the loaded module for the
+     * lifetime of the process, and unloading it causes SIGSEGV on shutdown.
+     */
     memset(plat, 0, sizeof(*plat));
     assert(plat->dl_handle == NULL);
 }
@@ -170,7 +173,6 @@ void scratch_window_platform_apply_tray_coords(
     }
     assert(plat != NULL);
     assert(window != NULL);
-    (void)tray_x;
 
     if (plat->placement_mode != SCRATCH_PLACEMENT_LAYER_SHELL ||
         !plat->layer_shell_initialized ||
@@ -183,20 +185,40 @@ void scratch_window_platform_apply_tray_coords(
         return;
     }
     GListModel *monitors = gdk_display_get_monitors(display);
-    if (monitors == NULL || g_list_model_get_n_items(monitors) == 0U) {
+    if (monitors == NULL) {
+        return;
+    }
+    const guint total = g_list_model_get_n_items(monitors);
+    if (total == 0U) {
         return;
     }
 
-    GdkMonitor *mon = (GdkMonitor *)g_list_model_get_item(monitors, 0U);
-    if (mon == NULL) {
+    GdkRectangle chosen = {0};
+    bool found_mon = false;
+    const guint limit = (total < SCRATCH_MAX_MONITORS) ? total : SCRATCH_MAX_MONITORS;
+    for (guint i = 0U; i < limit; ++i) {
+        GdkMonitor *mon = (GdkMonitor *)g_list_model_get_item(monitors, i);
+        if (mon == NULL) {
+            continue;
+        }
+        GdkRectangle geom = {0};
+        gdk_monitor_get_geometry(mon, &geom);
+        g_object_unref(mon);
+        if (!found_mon) {
+            chosen = geom;
+            found_mon = true;
+        }
+        if (tray_x >= geom.x && tray_x < (geom.x + geom.width) &&
+            tray_y >= geom.y && tray_y < (geom.y + geom.height)) {
+            chosen = geom;
+            break;
+        }
+    }
+    if (!found_mon || chosen.height <= 0) {
         return;
     }
 
-    GdkRectangle geom;
-    gdk_monitor_get_geometry(mon, &geom);
-    g_object_unref(mon);
-
-    const bool prefer_bottom = (geom.height > 0) && (tray_y > (geom.height / 2));
+    const bool prefer_bottom = (tray_y - chosen.y) > (chosen.height / 2);
     apply_layer_shell_anchors(plat, window, prefer_bottom);
 }
 

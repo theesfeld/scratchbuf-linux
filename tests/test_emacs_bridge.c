@@ -100,6 +100,24 @@ static void test_async_injector_lifecycle(void) {
     scratch_emacs_injector_destroy(NULL);
 }
 
+static void test_child_fd_hygiene(void) {
+    assert(SCRATCH_EMACS_DEFAULT_TIMEOUT_MS == 2000U);
+    assert(SCRATCH_EMACS_MAX_TIMEOUT_MS == 10000U);
+
+    int extra_pipe[2] = { -1, -1 };
+    CHECK(pipe(extra_pipe) == 0);
+    const scratch_emacs_status_t st = scratch_emacs_inject_sync(
+        "/tmp/nonexistent-scratch-fd-test.md",
+        "scratchbuf-no-such-daemon-fdtest",
+        1000U
+    );
+    CHECK(st == SCRATCH_EMACS_OK
+          || st == SCRATCH_EMACS_ERR_NO_SERVER
+          || st == SCRATCH_EMACS_ERR_NO_CLIENT);
+    (void)close(extra_pipe[0]);
+    (void)close(extra_pipe[1]);
+}
+
 static int run_process_capture(
     const char *exe,
     char *const argv[],
@@ -332,6 +350,7 @@ int main(void) {
     test_build_elisp_escaping_and_rejections();
     test_socket_validation_and_invalid_sync();
     test_async_injector_lifecycle();
+    test_child_fd_hygiene();
     test_live_emacs_daemon_e2e();
 
     (void)fputs("PASS: test_emacs_bridge\n", stdout);

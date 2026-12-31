@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <glib-unix.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,15 @@
 
 /** Maximum X11 events drained per GLib wakeup. */
 #define SCRATCH_MAX_X11_EVENTS 64U
+
+/** Maximum shortcuts inspected in portal `ListShortcuts` response. */
+#define SCRATCH_MAX_PORTAL_SHORTCUTS 128U
+
+/** X11 error handler signature. */
+typedef int (*scratch_x11_err_fn)(void *, void *);
+
+/** Bounded file-static flag for synchronous XGrabKey error detection. */
+static volatile sig_atomic_t g_x11_grab_error = 0;
 
 /** ABI-stable X11 constants (Xlib protocol fixed since X11R1). */
 #define SCRATCH_X11_KEYPRESS   2
@@ -80,7 +90,7 @@ typedef struct {
     int (*next_event)(void *dpy, scratch_xevent_t *ev);
     int (*close_display)(void *dpy);
     int (*connection_number)(void *dpy);
-    void *(*set_error_handler)(int (*handler)(void *, void *));
+    scratch_x11_err_fn (*set_error_handler)(scratch_x11_err_fn handler);
     void *display;
     unsigned long root_win;
     int grabbed_keycode;
@@ -97,6 +107,7 @@ struct scratch_hotkey {
 
     /* XDG Portal state */
     GDBusConnection *conn;
+    GCancellable *cancellable;
     char session_handle[256];
     guint req_sub_id;
     guint act_sub_id;
@@ -228,11 +239,12 @@ bool scratch_hotkey_format_portal_trigger(const char *accel, char *out, size_t o
     return (n > 0 && (size_t)n < out_cap);
 }
 
-static int x11_ignore_error(void *dpy, void *ev) {
+static int x11_grab_error_handler(void *dpy, void *ev) {
     assert(SCRATCH_X11_KEYPRESS == 2);
     assert(SCRATCH_X11_GRAB_ASYNC == 1);
     (void)dpy;
     (void)ev;
+    g_x11_grab_error = 1;
     return 0;
 }
 
@@ -289,12 +301,14 @@ static void x11_ungrab_current(x11_hotkey_state_t *x11) {
     static const unsigned int extra_masks[4] = {
         0U, SCRATCH_X11_MOD2_MASK, SCRATCH_X11_LOCK_MASK, SCRATCH_X11_MOD2_MASK | SCRATCH_X11_LOCK_MASK
     };
+    scratch_x11_err_fn prev_handler = x11->set_error_handler(x11_grab_error_handler);
     for (size_t i = 0U; i < 4U; ++i) {
         (void)x11->ungrab_key(
             x11->display, x11->grabbed_keycode, x11->grabbed_mods | extra_masks[i], x11->root_win
         );
     }
     (void)x11->sync_fn(x11->display, 0);
+    (void)x11->set_error_handler(prev_handler);
     x11->grabbed = false;
 }
 
@@ -329,6 +343,8 @@ static bool x11_apply_grab(x11_hotkey_state_t *x11, const char *accel) {
     static const unsigned int extra_masks[4] = {
         0U, SCRATCH_X11_MOD2_MASK, SCRATCH_X11_LOCK_MASK, SCRATCH_X11_MOD2_MASK | SCRATCH_X11_LOCK_MASK
     };
+    g_x11_grab_error = 0;
+    scratch_x11_err_fn prev_handler = x11->set_error_handler(x11_grab_error_handler);
     for (size_t i = 0U; i < 4U; ++i) {
         (void)x11->grab_key(
             x11->display, (int)kc, xmods | extra_masks[i], x11->root_win,
@@ -336,6 +352,17 @@ static bool x11_apply_grab(x11_hotkey_state_t *x11, const char *accel) {
         );
     }
     (void)x11->sync_fn(x11->display, 0);
+    if (g_x11_grab_error != 0) {
+        for (size_t i = 0U; i < 4U; ++i) {
+            (void)x11->ungrab_key(
+                x11->display, (int)kc, xmods | extra_masks[i], x11->root_win
+            );
+        }
+        (void)x11->sync_fn(x11->display, 0);
+        (void)x11->set_error_handler(prev_handler);
+        return false;
+    }
+    (void)x11->set_error_handler(prev_handler);
     x11->grabbed_keycode = (int)kc;
     x11->grabbed_mods = xmods;
     x11->grabbed = true;
@@ -353,14 +380,16 @@ static gboolean x11_fd_ready_cb(gint fd, GIOCondition cond, gpointer user_data) 
         return G_SOURCE_REMOVE;
     }
 
-    const unsigned int ignore = SCRATCH_X11_LOCK_MASK | SCRATCH_X11_MOD2_MASK;
+    const unsigned int mod_mask =
+        SCRATCH_X11_SHIFT_MASK | SCRATCH_X11_CTRL_MASK |
+        SCRATCH_X11_MOD1_MASK | SCRATCH_X11_MOD4_MASK;
     for (size_t i = 0U; i < SCRATCH_MAX_X11_EVENTS && hk->x11.pending(hk->x11.display) > 0; ++i) {
         scratch_xevent_t ev;
         memset(&ev, 0, sizeof(ev));
         (void)hk->x11.next_event(hk->x11.display, &ev);
         if (ev.type == SCRATCH_X11_KEYPRESS &&
             (int)ev.xkey.keycode == hk->x11.grabbed_keycode &&
-            (ev.xkey.state & ~ignore) == hk->x11.grabbed_mods) {
+            (ev.xkey.state & mod_mask) == hk->x11.grabbed_mods) {
             if (hk->cb != NULL) {
                 hk->cb(NULL, hk->user_data);
             }
@@ -376,7 +405,6 @@ static bool try_start_x11_fallback(scratch_hotkey_t *hk) {
     if (getenv("DISPLAY") == NULL || !x11_load_symbols(&hk->x11)) {
         return false;
     }
-    (void)hk->x11.set_error_handler(x11_ignore_error);
     hk->x11.display = hk->x11.open_display(NULL);
     if (hk->x11.display == NULL) {
         (void)dlclose(hk->x11.dl_handle);
@@ -394,11 +422,16 @@ static bool try_start_x11_fallback(scratch_hotkey_t *hk) {
 
     const int xfd = hk->x11.connection_number(hk->x11.display);
     GSource *src = g_unix_fd_source_new(xfd, G_IO_IN);
-    if (src != NULL) {
-        g_source_set_callback(src, (GSourceFunc)(void (*)(void))x11_fd_ready_cb, hk, NULL);
-        (void)g_source_attach(src, NULL);
-        hk->x11.fd_source = src;
+    if (src == NULL) {
+        x11_ungrab_current(&hk->x11);
+        (void)hk->x11.close_display(hk->x11.display);
+        (void)dlclose(hk->x11.dl_handle);
+        memset(&hk->x11, 0, sizeof(hk->x11));
+        return false;
     }
+    g_source_set_callback(src, (GSourceFunc)(void (*)(void))x11_fd_ready_cb, hk, NULL);
+    (void)g_source_attach(src, NULL);
+    hk->x11.fd_source = src;
     hk->backend = SCRATCH_HOTKEY_X11;
     return true;
 }
@@ -517,6 +550,139 @@ static bool portal_bind_shortcuts(scratch_hotkey_t *hk, const char *parent_windo
     return true;
 }
 
+static void on_list_shortcuts_response(
+    GDBusConnection *conn,
+    const gchar *sender,
+    const gchar *obj_path,
+    const gchar *iface,
+    const gchar *sig,
+    GVariant *params,
+    gpointer user_data
+) {
+    scratch_hotkey_t *hk = (scratch_hotkey_t *)user_data;
+    assert(hk != NULL);
+    assert(params != NULL);
+    (void)conn;
+    (void)sender;
+    (void)obj_path;
+    (void)iface;
+    (void)sig;
+
+    if (hk->req_sub_id != 0U) {
+        g_dbus_connection_signal_unsubscribe(hk->conn, hk->req_sub_id);
+        hk->req_sub_id = 0U;
+    }
+
+    guint32 response = 1U;
+    GVariant *results = NULL;
+    g_variant_get(params, "(u@a{sv})", &response, &results);
+
+    bool already_bound = false;
+    if (response == 0U && results != NULL) {
+        GVariant *shortcuts = g_variant_lookup_value(results, "shortcuts", G_VARIANT_TYPE("a(sa{sv})"));
+        if (shortcuts != NULL) {
+            GVariantIter iter;
+            g_variant_iter_init(&iter, shortcuts);
+            const gchar *sc_id = NULL;
+            GVariant *sc_props = NULL;
+            for (size_t i = 0U;
+                 i < SCRATCH_MAX_PORTAL_SHORTCUTS &&
+                 g_variant_iter_next(&iter, "(&s@a{sv})", &sc_id, &sc_props);
+                 ++i) {
+                if (sc_props != NULL) {
+                    g_variant_unref(sc_props);
+                    sc_props = NULL;
+                }
+                if (sc_id != NULL && strcmp(sc_id, SCRATCH_SHORTCUT_ID) == 0) {
+                    already_bound = true;
+                    break;
+                }
+            }
+            g_variant_unref(shortcuts);
+        }
+    }
+    if (results != NULL) {
+        g_variant_unref(results);
+    }
+
+    if (!already_bound) {
+        (void)portal_bind_shortcuts(hk, hk->pending_parent_win);
+    }
+}
+
+static void on_list_shortcuts_call_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (ret != NULL) {
+        g_variant_unref(ret);
+        return;
+    }
+    const gboolean cancelled = (err != NULL && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+    if (err != NULL) {
+        g_error_free(err);
+    }
+    if (cancelled) {
+        return;
+    }
+    scratch_hotkey_t *hk = (scratch_hotkey_t *)user_data;
+    assert(hk != NULL);
+    if (hk->req_sub_id != 0U && hk->conn != NULL) {
+        g_dbus_connection_signal_unsubscribe(hk->conn, hk->req_sub_id);
+        hk->req_sub_id = 0U;
+    }
+    (void)portal_bind_shortcuts(hk, hk->pending_parent_win);
+}
+
+static void portal_list_shortcuts(scratch_hotkey_t *hk) {
+    assert(hk != NULL);
+    assert(hk->conn != NULL);
+
+    if (hk->session_handle[0] == '\0') {
+        return;
+    }
+    hk->token_seq++;
+    char req_tok[64];
+    char req_path[256];
+    (void)snprintf(req_tok, sizeof(req_tok), "scratch_ls_%lu_%u", (unsigned long)getpid(), hk->token_seq);
+    build_portal_request_path(hk, req_tok, req_path, sizeof(req_path));
+
+    if (hk->req_sub_id != 0U) {
+        g_dbus_connection_signal_unsubscribe(hk->conn, hk->req_sub_id);
+        hk->req_sub_id = 0U;
+    }
+    hk->req_sub_id = g_dbus_connection_signal_subscribe(
+        hk->conn,
+        SCRATCH_PORTAL_BUS,
+        SCRATCH_PORTAL_REQ,
+        "Response",
+        req_path,
+        NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        on_list_shortcuts_response,
+        hk,
+        NULL
+    );
+
+    GVariantBuilder opts;
+    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&opts, "{sv}", "handle_token", g_variant_new_string(req_tok));
+
+    g_dbus_connection_call(
+        hk->conn,
+        SCRATCH_PORTAL_BUS,
+        SCRATCH_PORTAL_PATH,
+        SCRATCH_PORTAL_IFACE,
+        "ListShortcuts",
+        g_variant_new("(oa{sv})", hk->session_handle, &opts),
+        NULL,
+        G_DBUS_CALL_FLAGS_NONE,
+        2000,
+        hk->cancellable,
+        on_list_shortcuts_call_done,
+        hk
+    );
+}
+
 static void on_create_session_response(
     GDBusConnection *conn,
     const gchar *sender,
@@ -562,13 +728,38 @@ static void on_create_session_response(
             hk,
             NULL
         );
-        (void)portal_bind_shortcuts(hk, hk->pending_parent_win);
+        portal_list_shortcuts(hk);
     } else if (getenv("WAYLAND_DISPLAY") == NULL) {
         (void)try_start_x11_fallback(hk);
     }
 
     if (results != NULL) {
         g_variant_unref(results);
+    }
+}
+
+static void on_create_session_call_done(GObject *src, GAsyncResult *res, gpointer user_data) {
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (ret != NULL) {
+        g_variant_unref(ret);
+        return;
+    }
+    const gboolean cancelled = (err != NULL && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED));
+    if (err != NULL) {
+        g_error_free(err);
+    }
+    if (cancelled) {
+        return;
+    }
+    scratch_hotkey_t *hk = (scratch_hotkey_t *)user_data;
+    assert(hk != NULL);
+    if (hk->req_sub_id != 0U && hk->conn != NULL) {
+        g_dbus_connection_signal_unsubscribe(hk->conn, hk->req_sub_id);
+        hk->req_sub_id = 0U;
+    }
+    if (hk->backend == SCRATCH_HOTKEY_NONE && getenv("WAYLAND_DISPLAY") == NULL) {
+        (void)try_start_x11_fallback(hk);
     }
 }
 
@@ -583,6 +774,7 @@ static bool try_start_portal(scratch_hotkey_t *hk, GDBusConnection *conn) {
         return false;
     }
     hk->conn = bus;
+    hk->cancellable = g_cancellable_new();
     hk->token_seq++;
 
     char req_tok[64];
@@ -620,9 +812,9 @@ static bool try_start_portal(scratch_hotkey_t *hk, GDBusConnection *conn) {
         NULL,
         G_DBUS_CALL_FLAGS_NONE,
         2000,
-        NULL,
-        NULL,
-        NULL
+        hk->cancellable,
+        on_create_session_call_done,
+        hk
     );
     return true;
 }
@@ -712,6 +904,11 @@ void scratch_hotkey_destroy(scratch_hotkey_t *hk) {
     assert(hk != NULL);
     assert(sizeof(*hk) > 0U);
 
+    if (hk->cancellable != NULL) {
+        g_cancellable_cancel(hk->cancellable);
+        g_object_unref(hk->cancellable);
+        hk->cancellable = NULL;
+    }
     if (hk->conn != NULL) {
         if (hk->req_sub_id != 0U) {
             g_dbus_connection_signal_unsubscribe(hk->conn, hk->req_sub_id);

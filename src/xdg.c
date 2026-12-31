@@ -283,7 +283,12 @@ static scratch_xdg_status_t mkdir_p_mode(const char *path, mode_t mode) {
     for (size_t i = 1U; i < len && depth < SCRATCH_MAX_PATH_DEPTH; ++i) {
         if (buf[i] == '/') {
             buf[i] = '\0';
-            if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+            struct stat st;
+            if (stat(buf, &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) {
+                    return SCRATCH_XDG_ERR_IO;
+                }
+            } else if (mkdir(buf, mode) != 0 && errno != EEXIST) {
                 return SCRATCH_XDG_ERR_IO;
             }
             buf[i] = '/';
@@ -291,12 +296,23 @@ static scratch_xdg_status_t mkdir_p_mode(const char *path, mode_t mode) {
         }
     }
 
-    if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+    struct stat final_st;
+    if (lstat(buf, &final_st) != 0) {
+        if (mkdir(buf, mode) != 0 && errno != EEXIST) {
+            return SCRATCH_XDG_ERR_IO;
+        }
+    }
+
+    const int dfd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
         return SCRATCH_XDG_ERR_IO;
     }
-    if (chmod(buf, mode) != 0) {
+    if (fstat(dfd, &final_st) != 0 || !S_ISDIR(final_st.st_mode)
+        || final_st.st_uid != geteuid() || fchmod(dfd, mode) != 0) {
+        (void)close(dfd);
         return SCRATCH_XDG_ERR_IO;
     }
+    (void)close(dfd);
     return SCRATCH_XDG_OK;
 }
 
@@ -406,7 +422,7 @@ scratch_xdg_status_t scratch_xdg_init_config(const char *config_path, bool force
 
     const size_t payload_len = sizeof(SCRATCH_DEFAULT_CONFIG_TEMPLATE) - 1U;
     if (!force) {
-        const int fd = open(config_path, O_WRONLY | O_CREAT | O_EXCL, 0600U);
+        const int fd = open(config_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600U);
         if (fd < 0) {
             return (errno == EEXIST) ? SCRATCH_XDG_ERR_EXISTS : SCRATCH_XDG_ERR_IO;
         }

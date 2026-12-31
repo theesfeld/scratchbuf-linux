@@ -22,6 +22,8 @@ extern "C" {
 /** Options passed from `main()` into the GTK4 + libadwaita application loop. */
 typedef struct {
     bool start_hidden;
+    bool daemon_mode;
+    bool prefer_show;
     bool open_settings;
     bool open_pair_dialog;
     bool verbose;

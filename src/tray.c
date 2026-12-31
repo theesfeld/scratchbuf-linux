@@ -391,6 +391,43 @@ static GVariant *build_layout_node(const scratch_tray_t *tray, int32_t parent_id
     return g_variant_new("(i@a{sv}av)", parent_id, props, &children);
 }
 
+static bool menu_id_to_action(int32_t id, scratch_tray_action_t *out) {
+    assert(out != NULL);
+    assert(SCRATCH_TRAY_MENU_COUNT == 13U);
+
+    switch (id) {
+        case SCRATCH_TRAY_ACT_TOGGLE:
+            *out = SCRATCH_TRAY_ACT_TOGGLE;
+            return true;
+        case SCRATCH_TRAY_ACT_MODE_DROPDOWN:
+            *out = SCRATCH_TRAY_ACT_MODE_DROPDOWN;
+            return true;
+        case SCRATCH_TRAY_ACT_MODE_NORMAL:
+            *out = SCRATCH_TRAY_ACT_MODE_NORMAL;
+            return true;
+        case SCRATCH_TRAY_ACT_COPY_ALL:
+            *out = SCRATCH_TRAY_ACT_COPY_ALL;
+            return true;
+        case SCRATCH_TRAY_ACT_PASTE_APPEND:
+            *out = SCRATCH_TRAY_ACT_PASTE_APPEND;
+            return true;
+        case SCRATCH_TRAY_ACT_SYNC_NOW:
+            *out = SCRATCH_TRAY_ACT_SYNC_NOW;
+            return true;
+        case SCRATCH_TRAY_ACT_PAIR_DEVICE:
+            *out = SCRATCH_TRAY_ACT_PAIR_DEVICE;
+            return true;
+        case SCRATCH_TRAY_ACT_SETTINGS:
+            *out = SCRATCH_TRAY_ACT_SETTINGS;
+            return true;
+        case SCRATCH_TRAY_ACT_QUIT:
+            *out = SCRATCH_TRAY_ACT_QUIT;
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void handle_menu_event(scratch_tray_t *tray, int32_t id, const char *event_id) {
     assert(tray != NULL);
     assert(event_id != NULL);
@@ -398,11 +435,11 @@ static void handle_menu_event(scratch_tray_t *tray, int32_t id, const char *even
     if (strcmp(event_id, "clicked") != 0 || tray->menu_cb == NULL) {
         return;
     }
-    const tray_menu_def_t *def = find_menu_def(id);
-    if (def == NULL || def->is_separator) {
+    scratch_tray_action_t act = SCRATCH_TRAY_ACT_TOGGLE;
+    if (!menu_id_to_action(id, &act)) {
         return;
     }
-    tray->menu_cb((scratch_tray_action_t)id, tray->user_data);
+    tray->menu_cb(act, tray->user_data);
 }
 
 static void handle_menu_group_props(
@@ -426,6 +463,86 @@ static void handle_menu_group_props(
     }
     g_variant_iter_free(id_iter);
     g_dbus_method_invocation_return_value(inv, g_variant_new("(a(ia{sv}))", &out));
+}
+
+static void handle_menu_get_property(
+    const scratch_tray_t *tray,
+    GVariant *params,
+    GDBusMethodInvocation *inv
+) {
+    assert(tray != NULL);
+    assert(inv != NULL);
+
+    gint32 id = 0;
+    const gchar *name = NULL;
+    g_variant_get(params, "(i&s)", &id, &name);
+
+    if (id < 0 || name == NULL || (id != 0 && find_menu_def(id) == NULL)) {
+        g_dbus_method_invocation_return_error(
+            inv,
+            G_DBUS_ERROR,
+            G_DBUS_ERROR_INVALID_ARGS,
+            "Unknown menu item id %d",
+            (int)id
+        );
+        return;
+    }
+
+    GVariant *dict = g_variant_ref_sink(build_menu_props_dict(tray, id));
+    GVariant *val = g_variant_lookup_value(dict, name, NULL);
+    g_variant_unref(dict);
+
+    if (val == NULL) {
+        g_dbus_method_invocation_return_error(
+            inv,
+            G_DBUS_ERROR,
+            G_DBUS_ERROR_UNKNOWN_PROPERTY,
+            "Property '%s' not found on menu item %d",
+            name,
+            (int)id
+        );
+        return;
+    }
+
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(v)", val));
+    g_variant_unref(val);
+}
+
+static void handle_menu_event_group(
+    scratch_tray_t *tray,
+    GVariant *params,
+    GDBusMethodInvocation *inv
+) {
+    assert(tray != NULL);
+    assert(inv != NULL);
+
+    GVariantIter *ev_iter = NULL;
+    g_variant_get(params, "(a(isvu))", &ev_iter);
+
+    GVariantBuilder errs;
+    g_variant_builder_init(&errs, G_VARIANT_TYPE("ai"));
+
+    gint32 id = 0;
+    const gchar *ev_id = NULL;
+    GVariant *ev_data = NULL;
+    guint32 ts = 0U;
+    for (size_t i = 0U;
+         i < SCRATCH_TRAY_MAX_GROUP_IDS &&
+         g_variant_iter_next(ev_iter, "(i&svu)", &id, &ev_id, &ev_data, &ts);
+         ++i) {
+        (void)ts;
+        if (ev_data != NULL) {
+            g_variant_unref(ev_data);
+            ev_data = NULL;
+        }
+        if (id != 0 && find_menu_def(id) == NULL) {
+            g_variant_builder_add(&errs, "i", id);
+        } else if (ev_id != NULL) {
+            handle_menu_event(tray, id, ev_id);
+        }
+    }
+    g_variant_iter_free(ev_iter);
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(ai)", &errs));
 }
 
 static void menu_method_call(
@@ -455,7 +572,7 @@ static void menu_method_call(
     } else if (strcmp(method, "GetGroupProperties") == 0) {
         handle_menu_group_props(tray, params, inv);
     } else if (strcmp(method, "GetProperty") == 0) {
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(v)", g_variant_new_string("")));
+        handle_menu_get_property(tray, params, inv);
     } else if (strcmp(method, "Event") == 0) {
         gint32 id = 0;
         const gchar *ev_id = NULL;
@@ -465,9 +582,7 @@ static void menu_method_call(
         }
         g_dbus_method_invocation_return_value(inv, NULL);
     } else if (strcmp(method, "EventGroup") == 0) {
-        GVariantBuilder errs;
-        g_variant_builder_init(&errs, G_VARIANT_TYPE("ai"));
-        g_dbus_method_invocation_return_value(inv, g_variant_new("(ai)", &errs));
+        handle_menu_event_group(tray, params, inv);
     } else if (strcmp(method, "AboutToShow") == 0) {
         g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", FALSE));
     } else if (strcmp(method, "AboutToShowGroup") == 0) {

@@ -59,8 +59,12 @@ typedef enum {
     IPC_OP_STATUS = 8,
     IPC_OP_QUIT = 9,
     IPC_OP_RELOAD_DISK = 10,
-    IPC_OP_PAIR_START = 11
+    IPC_OP_PAIR_START = 11,
+    IPC_OP_RELOAD_PEERS = 12
 } scratch_ipc_op_t;
+
+/** Compatibility alias for `IPC_OP_RELOAD_PEERS`. */
+#define SCRATCH_IPC_OP_RELOAD_PEERS IPC_OP_RELOAD_PEERS
 
 /** Status codes returned by IPC server and client routines. */
 typedef enum {

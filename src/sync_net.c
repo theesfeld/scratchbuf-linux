@@ -11,6 +11,7 @@
 #include "sync_net.h"
 
 #include "ble_sync.h"
+#include "mdns_fallback.h"
 #include "storage.h"
 
 #include <arpa/inet.h>
@@ -29,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -102,14 +104,22 @@
 /** Maximum socket send/recv loop iterations per frame. */
 #define SYNC_MAX_IO_LOOPS 4096U
 
-/** Maximum mDNS discovered peers tracked simultaneously. */
-#define SYNC_MAX_MDNS_PEERS SCRATCHSYNC_MAX_PEERS
+/** Maximum tracked pending GLib idle callback sources. */
+#define SYNC_MAX_IDLE_SOURCES 32U
 
-/** Single mDNS-discovered peer endpoint. */
+/** Maximum mDNS discovered peers tracked simultaneously (paired + nearby). */
+#define SYNC_MAX_DISCOVERED_PEERS SCRATCH_MDNS_CACHE_MAX
+
+/** Single mDNS-discovered peer endpoint (Avahi or built-in RFC 6762 fallback). */
 typedef struct {
     char peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char name[SCRATCH_PEER_NAME_MAX];
+    char host[SCRATCH_PEER_ENDPOINT_MAX];
     char endpoint[SCRATCH_PEER_ENDPOINT_MAX];
     char service_name[128];
+    uint16_t port;
+    bool ready_to_pair;
+    uint64_t last_seen_mono_ms;
 } mdns_peer_entry_t;
 
 /** String list helper for attachments and endpoints. */
@@ -128,6 +138,7 @@ typedef struct {
 typedef struct {
     char state_sha256[65];
     char vv_json[SCRATCH_VV_JSON_MAX];
+    char hlc[SCRATCHSYNC_HLC_BUF_LEN];
     name_list_t attachments;
     ancestor_list_t recent_ancestors;
 } wire_offer_t;
@@ -141,6 +152,7 @@ typedef struct {
 /** Decoded `SYNC_BUFFER` payload. */
 typedef struct {
     char vv_json[SCRATCH_VV_JSON_MAX];
+    char hlc[SCRATCHSYNC_HLC_BUF_LEN];
     char *text;
     size_t text_len;
     ancestor_list_t recent_ancestors;
@@ -159,6 +171,7 @@ typedef struct {
 typedef struct {
     scratch_sync_net_t *net;
     int fd;
+    size_t slot_idx;
 } inbound_conn_arg_t;
 
 /** Sync session commit outcome returned from snapshot-backed exchange. */
@@ -166,85 +179,121 @@ typedef struct {
     char remote_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
     char remote_name[SCRATCH_PEER_NAME_MAX];
     char merged_vv[SCRATCH_VV_JSON_MAX];
+    char merged_hlc[SCRATCHSYNC_HLC_BUF_LEN];
+    char post_merge_sha[65];
     bool has_merged_vv;
+    bool has_merged_hlc;
+    bool has_post_merge_sha;
     bool changed;
     bool conflict;
     char conflict_archive[SCRATCH_MAX_ARCHIVE_NAME];
 } sync_session_result_t;
 
+/** Session-scoped wire I/O context with reusable cipher frame buffer. */
+typedef struct {
+    ScratchSyncHandle *h;
+    int fd;
+    uint8_t *cipher;
+} sync_wire_ctx_t;
+
+/** Refcounted guard tracking queued `g_idle_add` callbacks for safe destroy. */
+typedef struct {
+    pthread_mutex_t mu;
+    bool alive;
+    bool event_pending;
+    size_t refs;
+    guint source_ids[SYNC_MAX_IDLE_SOURCES];
+    size_t source_count;
+} sync_idle_guard_t;
+
 /** Argument passed to the joinable pairing worker thread. */
 typedef struct {
     scratch_sync_net_t *net;
     bool is_initiator;
+    bool is_pake;
     int fd;
     uint8_t first_msg1[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
     size_t first_msg1_len;
     uint8_t expected_remote_pub[SCRATCHSYNC_KEY_LEN];
     uint8_t qr_psk[SCRATCHSYNC_KEY_LEN];
+    char pake_pin[SCRATCHSYNC_PIN_BUF_LEN];
     char remote_name[SCRATCH_PEER_NAME_MAX];
     char endpoints[SCRATCH_PEER_MAX_ENDPOINTS][SCRATCH_PEER_ENDPOINT_MAX];
     size_t endpoint_count;
     char ble_hint[SCRATCH_PEER_BLE_HINT_MAX];
 } pair_worker_arg_t;
 
-/** Main Peer Sync network engine state. */
+/** Main Peer Sync network engine state (ordered for minimal struct padding). */
 struct scratch_sync_net {
-    scratch_xdg_paths_t paths;
-    scratch_config_t cfg;
-    scratch_peer_store_t store;
-
+    /* 8-byte aligned pointers, callbacks, timestamps, threads, and large structs */
     scratch_sync_merged_cb merged_cb;
     scratch_sync_event_cb event_cb;
     void *user_data;
+    sync_idle_guard_t *idle_guard;
 
-    pthread_mutex_t lock;
-    pthread_cond_t pair_cond;
-    pthread_cond_t inbound_cond;
-
-    scratch_sync_state_t state;
-    bool running;
-    bool stop_requested;
-    bool worker_started;
-    bool sync_requested;
     uint64_t next_debounce_ms;
     uint64_t last_auto_sync_unix;
     uint64_t last_sync_unix;
-    char last_error[128];
-
-    int listen_fd;
-    int wake_pipe[2];
-    uint16_t listen_port;
     pthread_t worker_thread;
-
-    /* Bounded inbound handler pool & active-peer tie-breaker table */
     size_t active_inbound_conns;
-    active_sync_slot_t active_syncs[SCRATCHSYNC_MAX_PEERS];
     uint64_t sync_session_gen;
 
-    /* Avahi mDNS state */
     AvahiThreadedPoll *avahi_poll;
     AvahiClient *avahi_client;
     AvahiEntryGroup *avahi_group;
     AvahiServiceBrowser *avahi_browser;
     char *avahi_service_name;
-    bool mdns_active;
-    mdns_peer_entry_t mdns_peers[SYNC_MAX_MDNS_PEERS];
+    scratch_mdns_fallback_t *mdns_fallback;
     size_t mdns_peer_count;
-
-    /* Optional BlueZ BLE L2CAP CoC transport */
     scratch_ble_sync_t *ble;
-    bool ble_active;
-
-    /* Ephemeral QR pairing state (zeroized on cancel/complete/destroy) */
-    scratch_pairing_info_t pair_info;
-    uint8_t responder_qr_psk[SCRATCHSYNC_KEY_LEN];
     uint64_t responder_expires_mono_ms;
+    pthread_t pair_thread;
+
+    pthread_mutex_t lock;
+    pthread_mutex_t merge_lock;
+    pthread_cond_t pair_cond;
+    pthread_cond_t inbound_cond;
+    active_sync_slot_t active_syncs[SCRATCHSYNC_MAX_PEERS];
+    scratch_pairing_info_t pair_info;
+    scratch_xdg_paths_t paths;
+    scratch_peer_store_t store;
+
+    /* 4-byte aligned integers and enums */
+    scratch_sync_state_t state;
+    int listen_fd;
     uint32_t responder_pair_failures;
-    bool responder_qr_ready;
     int pair_decision; /* 0 = pending, 1 = accept, -1 = reject */
+    int pair_fd;
+    int wake_pipe[2];
+    int inbound_fds[SYNC_MAX_INBOUND_CONNS];
+    scratch_config_t cfg;
+
+    /* 2-byte aligned fields */
+    uint16_t listen_port;
+
+    /* 1-byte aligned booleans and byte/char arrays */
+    bool running;
+    bool stop_requested;
+    bool worker_started;
+    bool sync_requested;
+    bool ble_scan_requested;
+    bool mdns_clear_pair_pending;
+    bool vv_dirty;
+    bool mdns_active;
+    bool mdns_fallback_active;
+    bool ble_active;
+    bool responder_qr_ready;
+    bool responder_pin_ready;
+    bool pairing_succeeded;
     bool pair_thread_started;
     bool pair_thread_finished;
-    pthread_t pair_thread;
+    uint8_t responder_qr_psk[SCRATCHSYNC_KEY_LEN];
+    char responder_pin[SCRATCHSYNC_PIN_BUF_LEN];
+    char pairing_stage[64];
+    char last_paired_peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char last_paired_peer_name[SCRATCH_PEER_NAME_MAX];
+    char last_error[128];
+    mdns_peer_entry_t mdns_peers[SYNC_MAX_DISCOVERED_PEERS];
 };
 
 /* ==================== Basic Utility Helpers ==================== */
@@ -266,6 +315,16 @@ static uint64_t now_unix_secs(void) {
     const time_t t = time(NULL);
     assert(t >= 0 || t == (time_t)-1);
     return (t > 0) ? (uint64_t)t : 1U;
+}
+
+static uint64_t now_unix_ms_sync(void) {
+    _Static_assert(SCRATCHSYNC_HLC_MAX_LEN == 54U, "HLC len must be 54");
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        return 1U;
+    }
+    assert(ts.tv_nsec >= 0);
+    return ((uint64_t)ts.tv_sec * 1000U) + ((uint64_t)ts.tv_nsec / 1000000U);
 }
 
 static uint64_t now_mono_ms(void) {
@@ -355,11 +414,15 @@ static bool compute_buffer_sha256_hex(const char *text, size_t len, char out_hex
 /* ==================== GLib Main-Loop Event Marshaling ==================== */
 
 typedef struct {
+    sync_idle_guard_t *guard;
+    guint source_id;
     scratch_sync_event_cb cb;
     void *user_data;
 } idle_event_ctx_t;
 
 typedef struct {
+    sync_idle_guard_t *guard;
+    guint source_id;
     scratch_sync_merged_cb cb;
     void *user_data;
     char *new_text;
@@ -368,44 +431,186 @@ typedef struct {
     char conflict_file[SCRATCH_MAX_ARCHIVE_NAME];
 } idle_merged_ctx_t;
 
+static sync_idle_guard_t *idle_guard_create(void) {
+    _Static_assert(SYNC_MAX_IDLE_SOURCES == 32U, "max idle sources must be 32");
+    sync_idle_guard_t *g = (sync_idle_guard_t *)calloc(1U, sizeof(sync_idle_guard_t));
+    if (g == NULL) {
+        return NULL;
+    }
+    assert(g != NULL);
+    if (pthread_mutex_init(&g->mu, NULL) != 0) {
+        free(g);
+        return NULL;
+    }
+    g->alive = true;
+    g->refs = 1U;
+    return g;
+}
+
+static void idle_guard_unref(sync_idle_guard_t *g) {
+    assert(g != NULL);
+    _Static_assert(SYNC_MAX_IDLE_SOURCES == 32U, "max idle sources must be 32");
+    pthread_mutex_lock(&g->mu);
+    const bool destroy_now = (g->refs <= 1U);
+    if (g->refs > 0U) {
+        g->refs--;
+    }
+    pthread_mutex_unlock(&g->mu);
+    if (destroy_now) {
+        (void)pthread_mutex_destroy(&g->mu);
+        free(g);
+    }
+}
+
+static void idle_guard_untrack_locked(sync_idle_guard_t *g, guint sid) {
+    assert(g != NULL);
+    assert(g->source_count <= SYNC_MAX_IDLE_SOURCES);
+    if (sid == 0U) {
+        return;
+    }
+    for (size_t i = 0U; i < g->source_count; ++i) {
+        if (g->source_ids[i] == sid) {
+            g->source_ids[i] = g->source_ids[g->source_count - 1U];
+            g->source_count--;
+            break;
+        }
+    }
+}
+
+static guint idle_guard_track_locked(sync_idle_guard_t *g, guint sid) {
+    assert(g != NULL);
+    assert(g->source_count <= SYNC_MAX_IDLE_SOURCES);
+    guint evicted = 0U;
+    if (g->source_count >= SYNC_MAX_IDLE_SOURCES) {
+        evicted = g->source_ids[0];
+        memmove(&g->source_ids[0], &g->source_ids[1], (SYNC_MAX_IDLE_SOURCES - 1U) * sizeof(guint));
+        g->source_count = SYNC_MAX_IDLE_SOURCES - 1U;
+    }
+    g->source_ids[g->source_count++] = sid;
+    return evicted;
+}
+
+static void idle_guard_cancel_all(sync_idle_guard_t *g, bool mark_dead) {
+    assert(g != NULL);
+    _Static_assert(SYNC_MAX_IDLE_SOURCES == 32U, "max idle sources must be 32");
+
+    guint ids[SYNC_MAX_IDLE_SOURCES];
+    size_t count = 0U;
+    pthread_mutex_lock(&g->mu);
+    if (mark_dead) {
+        g->alive = false;
+    }
+    g->event_pending = false;
+    count = g->source_count;
+    if (count > 0U) {
+        memcpy(ids, g->source_ids, count * sizeof(guint));
+        g->source_count = 0U;
+    }
+    pthread_mutex_unlock(&g->mu);
+
+    for (size_t i = 0U; i < count && i < SYNC_MAX_IDLE_SOURCES; ++i) {
+        if (ids[i] != 0U) {
+            (void)g_source_remove(ids[i]);
+        }
+    }
+}
+
+static void destroy_event_idle(gpointer data) {
+    assert(data != NULL);
+    idle_event_ctx_t *ctx = (idle_event_ctx_t *)data;
+    assert(ctx->guard != NULL);
+    pthread_mutex_lock(&ctx->guard->mu);
+    idle_guard_untrack_locked(ctx->guard, ctx->source_id);
+    ctx->guard->event_pending = false;
+    pthread_mutex_unlock(&ctx->guard->mu);
+    idle_guard_unref(ctx->guard);
+    free(ctx);
+}
+
 static gboolean dispatch_event_idle(gpointer data) {
     assert(data != NULL);
     idle_event_ctx_t *ctx = (idle_event_ctx_t *)data;
-    assert(ctx->cb != NULL);
-    ctx->cb(ctx->user_data);
-    free(ctx);
+    assert(ctx->guard != NULL);
+
+    pthread_mutex_lock(&ctx->guard->mu);
+    const bool run = ctx->guard->alive;
+    ctx->guard->event_pending = false;
+    idle_guard_untrack_locked(ctx->guard, ctx->source_id);
+    pthread_mutex_unlock(&ctx->guard->mu);
+
+    if (run && ctx->cb != NULL) {
+        ctx->cb(ctx->user_data);
+    }
     return G_SOURCE_REMOVE;
+}
+
+static void destroy_merged_idle(gpointer data) {
+    assert(data != NULL);
+    idle_merged_ctx_t *ctx = (idle_merged_ctx_t *)data;
+    assert(ctx->guard != NULL);
+    pthread_mutex_lock(&ctx->guard->mu);
+    idle_guard_untrack_locked(ctx->guard, ctx->source_id);
+    pthread_mutex_unlock(&ctx->guard->mu);
+    idle_guard_unref(ctx->guard);
+    free(ctx->new_text);
+    free(ctx);
 }
 
 static gboolean dispatch_merged_idle(gpointer data) {
     assert(data != NULL);
     idle_merged_ctx_t *ctx = (idle_merged_ctx_t *)data;
-    assert(ctx->cb != NULL);
-    ctx->cb(
-        (ctx->new_text != NULL) ? ctx->new_text : "",
-        ctx->new_len,
-        ctx->had_conflict,
-        (ctx->conflict_file[0] != '\0') ? ctx->conflict_file : NULL,
-        ctx->user_data
-    );
-    free(ctx->new_text);
-    free(ctx);
+    assert(ctx->guard != NULL);
+
+    pthread_mutex_lock(&ctx->guard->mu);
+    const bool run = ctx->guard->alive;
+    idle_guard_untrack_locked(ctx->guard, ctx->source_id);
+    pthread_mutex_unlock(&ctx->guard->mu);
+
+    if (run && ctx->cb != NULL) {
+        ctx->cb(
+            (ctx->new_text != NULL) ? ctx->new_text : "",
+            ctx->new_len,
+            ctx->had_conflict,
+            (ctx->conflict_file[0] != '\0') ? ctx->conflict_file : NULL,
+            ctx->user_data
+        );
+    }
     return G_SOURCE_REMOVE;
 }
 
 static void post_event_cb(scratch_sync_net_t *net) {
     assert(net != NULL);
     assert(net->paths.data_home[0] == '/');
-    if (net->event_cb == NULL) {
+    if (net->event_cb == NULL || net->idle_guard == NULL) {
         return;
     }
-    idle_event_ctx_t *ctx = (idle_event_ctx_t *)malloc(sizeof(idle_event_ctx_t));
+
+    sync_idle_guard_t *g = net->idle_guard;
+    pthread_mutex_lock(&g->mu);
+    if (!g->alive || g->event_pending) {
+        pthread_mutex_unlock(&g->mu);
+        return;
+    }
+    idle_event_ctx_t *ctx = (idle_event_ctx_t *)calloc(1U, sizeof(idle_event_ctx_t));
     if (ctx == NULL) {
+        pthread_mutex_unlock(&g->mu);
         return;
     }
+    g->refs++;
+    g->event_pending = true;
+    ctx->guard = g;
     ctx->cb = net->event_cb;
     ctx->user_data = net->user_data;
-    (void)g_idle_add(dispatch_event_idle, ctx);
+    const guint sid = g_idle_add_full(
+        G_PRIORITY_DEFAULT_IDLE, dispatch_event_idle, ctx, destroy_event_idle
+    );
+    ctx->source_id = sid;
+    const guint evicted = (sid != 0U) ? idle_guard_track_locked(g, sid) : 0U;
+    pthread_mutex_unlock(&g->mu);
+
+    if (evicted != 0U) {
+        (void)g_source_remove(evicted);
+    }
 }
 
 static void post_merged_cb(
@@ -417,7 +622,7 @@ static void post_merged_cb(
 ) {
     assert(net != NULL);
     assert(len <= SCRATCHSYNC_MAX_BUFFER_BYTES);
-    if (net->merged_cb == NULL) {
+    if (net->merged_cb == NULL || net->idle_guard == NULL) {
         return;
     }
     idle_merged_ctx_t *ctx = (idle_merged_ctx_t *)calloc(1U, sizeof(idle_merged_ctx_t));
@@ -440,7 +645,27 @@ static void post_merged_cb(
     }
     ctx->cb = net->merged_cb;
     ctx->user_data = net->user_data;
-    (void)g_idle_add(dispatch_merged_idle, ctx);
+
+    sync_idle_guard_t *g = net->idle_guard;
+    pthread_mutex_lock(&g->mu);
+    if (!g->alive) {
+        pthread_mutex_unlock(&g->mu);
+        free(ctx->new_text);
+        free(ctx);
+        return;
+    }
+    g->refs++;
+    ctx->guard = g;
+    const guint sid = g_idle_add_full(
+        G_PRIORITY_DEFAULT_IDLE, dispatch_merged_idle, ctx, destroy_merged_idle
+    );
+    ctx->source_id = sid;
+    const guint evicted = (sid != 0U) ? idle_guard_track_locked(g, sid) : 0U;
+    pthread_mutex_unlock(&g->mu);
+
+    if (evicted != 0U) {
+        (void)g_source_remove(evicted);
+    }
 }
 
 static void wake_worker_pipe(scratch_sync_net_t *net) {
@@ -456,15 +681,30 @@ static void wake_worker_pipe(scratch_sync_net_t *net) {
 
 /* ==================== Framed Stream Socket I/O ==================== */
 
+static int remaining_deadline_ms(uint64_t deadline_ms) {
+    _Static_assert(SYNC_IO_TIMEOUT_MS > 0, "io timeout positive");
+    const uint64_t now = now_mono_ms();
+    if (now >= deadline_ms) {
+        return 0;
+    }
+    const uint64_t rem = deadline_ms - now;
+    return (rem > (uint64_t)INT_MAX) ? INT_MAX : (int)rem;
+}
+
 static bool net_write_all(int fd, const uint8_t *buf, size_t len, int timeout_ms) {
     assert(fd >= 0);
     assert(buf != NULL || len == 0U);
     assert(timeout_ms > 0);
 
+    const uint64_t deadline = now_mono_ms() + (uint64_t)timeout_ms;
     size_t off = 0U;
     for (size_t i = 0U; i < SYNC_MAX_IO_LOOPS && off < len; ++i) {
+        const int rem_ms = remaining_deadline_ms(deadline);
+        if (rem_ms <= 0) {
+            return false;
+        }
         struct pollfd pfd = { fd, POLLOUT, 0 };
-        const int prc = poll(&pfd, 1U, timeout_ms);
+        const int prc = poll(&pfd, 1U, rem_ms);
         if (prc < 0 && errno == EINTR) {
             continue;
         }
@@ -488,10 +728,15 @@ static bool net_read_exact(int fd, uint8_t *buf, size_t len, int timeout_ms) {
     assert(buf != NULL || len == 0U);
     assert(timeout_ms > 0);
 
+    const uint64_t deadline = now_mono_ms() + (uint64_t)timeout_ms;
     size_t off = 0U;
     for (size_t i = 0U; i < SYNC_MAX_IO_LOOPS && off < len; ++i) {
+        const int rem_ms = remaining_deadline_ms(deadline);
+        if (rem_ms <= 0) {
+            return false;
+        }
         struct pollfd pfd = { fd, POLLIN, 0 };
-        const int prc = poll(&pfd, 1U, timeout_ms);
+        const int prc = poll(&pfd, 1U, rem_ms);
         if (prc < 0 && errno == EINTR) {
             continue;
         }
@@ -528,19 +773,19 @@ static bool write_outer_frame(int fd, const uint8_t *data, size_t len, bool is_h
     return net_write_all(fd, hdr, 2U, timeout_ms) && net_write_all(fd, data, len, timeout_ms);
 }
 
-static bool read_outer_frame(
+static bool read_outer_frame_timeout(
     int fd,
     uint8_t *out,
     size_t out_cap,
     size_t *out_len,
-    bool is_handshake
+    bool is_handshake,
+    int timeout_ms
 ) {
     assert(fd >= 0);
     assert(out != NULL);
     assert(out_len != NULL);
 
     *out_len = 0U;
-    const int timeout_ms = is_handshake ? SYNC_HANDSHAKE_TIMEOUT_MS : SYNC_IO_TIMEOUT_MS;
     uint8_t hdr[2];
     if (!net_read_exact(fd, hdr, 2U, timeout_ms)) {
         return false;
@@ -558,6 +803,19 @@ static bool read_outer_frame(
     }
     *out_len = len;
     return true;
+}
+
+static bool read_outer_frame(
+    int fd,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len,
+    bool is_handshake
+) {
+    assert(fd >= 0);
+    assert(out_len != NULL);
+    const int timeout_ms = is_handshake ? SYNC_HANDSHAKE_TIMEOUT_MS : SYNC_IO_TIMEOUT_MS;
+    return read_outer_frame_timeout(fd, out, out_cap, out_len, is_handshake, timeout_ms);
 }
 
 /* ==================== Minimal Bounded JSON Builder & Parser ==================== */
@@ -632,8 +890,23 @@ static void sjb_str(sjbuf_t *b, const char *s, size_t n) {
     assert(s != NULL || n == 0U);
 
     sjb_raw(b, "\"", 1U);
-    for (size_t i = 0U; i < n; ++i) {
-        const unsigned char c = (unsigned char)s[i];
+    size_t i = 0U;
+    for (size_t outer = 0U; outer <= n && i < n; ++outer) {
+        const size_t run_start = i;
+        while (i < n) {
+            const unsigned char c = (unsigned char)s[i];
+            if (c < 0x20U || c == '"' || c == '\\') {
+                break;
+            }
+            i++;
+        }
+        if (i > run_start) {
+            sjb_raw(b, s + run_start, i - run_start);
+        }
+        if (i >= n) {
+            break;
+        }
+        const unsigned char c = (unsigned char)s[i++];
         if (c == '"' || c == '\\') {
             const char p[2] = { '\\', (char)c };
             sjb_raw(b, p, 2U);
@@ -650,15 +923,12 @@ static void sjb_str(sjbuf_t *b, const char *s, size_t n) {
             }
             const char p[2] = { '\\', m };
             sjb_raw(b, p, 2U);
-        } else if (c < 0x20U) {
+        } else {
             char esc[8];
             const int w = snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
             if (w == 6) {
                 sjb_raw(b, esc, 6U);
             }
-        } else {
-            const char ch = (char)c;
-            sjb_raw(b, &ch, 1U);
         }
     }
     sjb_raw(b, "\"", 1U);
@@ -819,6 +1089,24 @@ static bool sjp_str_alloc(sjp_t *p, size_t max_len, char **out_str, size_t *out_
     const size_t init_cap = (max_len + 1U < 256U) ? (max_len + 1U) : 256U;
     sjb_init(&dst, init_cap, max_len + 1U);
     for (size_t step = 0U; step < SYNC_MAX_BUFFER_JSON && p->pos < p->len; ++step) {
+        const size_t run_start = p->pos;
+        while (p->pos < p->len) {
+            const unsigned char c = (unsigned char)p->src[p->pos];
+            if (c < 0x20U || c == '"' || c == '\\') {
+                break;
+            }
+            p->pos++;
+        }
+        if (p->pos > run_start) {
+            sjb_raw(&dst, p->src + run_start, p->pos - run_start);
+            if (dst.failed) {
+                sjb_free(&dst);
+                return false;
+            }
+        }
+        if (p->pos >= p->len) {
+            break;
+        }
         const char c = p->src[p->pos++];
         if (c == '"') {
             if (dst.failed || dst.data == NULL) {
@@ -834,15 +1122,9 @@ static bool sjp_str_alloc(sjp_t *p, size_t max_len, char **out_str, size_t *out_
                 sjb_free(&dst);
                 return false;
             }
-        } else if ((unsigned char)c < 0x20U) {
+        } else {
             sjb_free(&dst);
             return false;
-        } else {
-            sjb_raw(&dst, &c, 1U);
-            if (dst.failed) {
-                sjb_free(&dst);
-                return false;
-            }
         }
     }
     sjb_free(&dst);
@@ -1009,6 +1291,42 @@ static bool sjp_skip(sjp_t *p) {
     return true;
 }
 
+static bool sjp_endpoint_array(
+    sjp_t *p,
+    char endpoints[SCRATCH_PEER_MAX_ENDPOINTS][SCRATCH_PEER_ENDPOINT_MAX],
+    size_t *out_count
+) {
+    assert(p != NULL);
+    assert(endpoints != NULL);
+    assert(out_count != NULL);
+
+    *out_count = 0U;
+    if (!sjp_chr(p, '[')) {
+        return false;
+    }
+    sjp_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == ']') {
+        p->pos++;
+        return true;
+    }
+    for (size_t i = 0U; i < 64U; ++i) {
+        char item[SCRATCH_PEER_ENDPOINT_MAX];
+        if (!sjp_str_fixed(p, item, sizeof(item))) {
+            return false;
+        }
+        if (*out_count < SCRATCH_PEER_MAX_ENDPOINTS) {
+            (void)snprintf(endpoints[(*out_count)++], SCRATCH_PEER_ENDPOINT_MAX, "%s", item);
+        }
+        sjp_ws(p);
+        if (p->pos < p->len && p->src[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        return sjp_chr(p, ']');
+    }
+    return false;
+}
+
 static bool sjp_name_array(sjp_t *p, name_list_t *list, size_t max_items) {
     assert(p != NULL);
     assert(list != NULL);
@@ -1038,6 +1356,31 @@ static bool sjp_name_array(sjp_t *p, name_list_t *list, size_t max_items) {
         return sjp_chr(p, ']');
     }
     return false;
+}
+
+static bool is_valid_canonical_hlc(const char *s) {
+    _Static_assert(SCRATCHSYNC_HLC_MAX_LEN == 54U, "HLC len must be 54");
+    if (s == NULL) {
+        return false;
+    }
+    if (s[0] == '\0') {
+        return true;
+    }
+    const size_t len = strnlen(s, SCRATCHSYNC_HLC_BUF_LEN);
+    assert(len <= SCRATCHSYNC_HLC_BUF_LEN);
+    if (len != SCRATCHSYNC_HLC_MAX_LEN || s[16] != '-' || s[21] != '-') {
+        return false;
+    }
+    for (size_t i = 0U; i < SCRATCHSYNC_HLC_MAX_LEN; ++i) {
+        if (i == 16U || i == 21U) {
+            continue;
+        }
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool is_valid_sha256_hex_sync(const char *s) {
@@ -1207,6 +1550,20 @@ static bool serialize_vv_pairs(sync_vv_pair_t *pairs, size_t count, char *out, s
     return ok;
 }
 
+static uint64_t extract_vv_counter(const char *vv_json, const char *peer_id) {
+    assert(peer_id != NULL);
+    assert(peer_id[0] != '\0');
+    sync_vv_pair_t pairs[64];
+    size_t count = 0U;
+    (void)parse_vv_pairs_into(vv_json, pairs, &count);
+    for (size_t i = 0U; i < count && i < 64U; ++i) {
+        if (strcmp(pairs[i].peer_id, peer_id) == 0) {
+            return pairs[i].counter;
+        }
+    }
+    return 0U;
+}
+
 static void bump_vv_json_local(const char *peer_id, char *vv_json, size_t cap) {
     assert(peer_id != NULL);
     assert(vv_json != NULL);
@@ -1260,7 +1617,7 @@ static void list_recent_ancestors(const char *base_store_dir, ancestor_list_t *o
     assert(out != NULL);
 
     out->count = 0U;
-    const int dirfd = open(base_store_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirfd = open(base_store_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return;
     }
@@ -1321,7 +1678,7 @@ static bool load_base_by_sha256(
     if (!is_valid_sha256_hex_sync(sha_hex)) {
         return false;
     }
-    const int dirfd = open(base_store_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirfd = open(base_store_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return false;
     }
@@ -1333,7 +1690,7 @@ static bool load_base_by_sha256(
     }
     char fname[80];
     const int fn = snprintf(fname, sizeof(fname), "%s.txt", sha_hex);
-    const int fd = (fn == 68) ? openat(dirfd, fname, O_RDONLY | O_NOFOLLOW) : -1;
+    const int fd = (fn == 68) ? openat(dirfd, fname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
     (void)close(dirfd);
     if (fd < 0) {
         return false;
@@ -1372,9 +1729,70 @@ static bool load_base_by_sha256(
     return true;
 }
 
-static void resolve_lca_base(
+static void serialize_ancestors_json(
+    const ancestor_list_t *anc,
+    char *out,
+    size_t out_cap
+) {
+    assert(out != NULL);
+    assert(out_cap >= 3U);
+
+    sjbuf_t jb;
+    const size_t icap = (out_cap < 256U) ? out_cap : 256U;
+    sjb_init(&jb, icap, out_cap);
+    sjb_cstr(&jb, "[");
+    if (anc != NULL) {
+        for (size_t i = 0U; i < anc->count && i < SYNC_MAX_RECENT_ANCESTORS; ++i) {
+            if (i > 0U) {
+                sjb_cstr(&jb, ",");
+            }
+            sjb_str(&jb, anc->hashes[i], strlen(anc->hashes[i]));
+        }
+    }
+    sjb_cstr(&jb, "]");
+    if (!jb.failed && jb.data != NULL && jb.len < out_cap) {
+        memcpy(out, jb.data, jb.len + 1U);
+    } else {
+        (void)snprintf(out, out_cap, "[]");
+    }
+    sjb_free(&jb);
+}
+
+static void prepend_peer_base_ancestor(
     const scratch_peer_store_t *store,
     const char *remote_peer_id,
+    ancestor_list_t *anc
+) {
+    assert(store != NULL);
+    assert(anc != NULL);
+
+    if (remote_peer_id == NULL || remote_peer_id[0] == '\0') {
+        return;
+    }
+    char sha[65] = { 0 };
+    if (scratch_peer_store_load_peer_base_sha(store, remote_peer_id, sha) != SCRATCH_PEER_OK
+        || sha[0] == '\0') {
+        return;
+    }
+    for (size_t i = 0U; i < anc->count && i < SYNC_MAX_RECENT_ANCESTORS; ++i) {
+        if (strcmp(anc->hashes[i], sha) == 0) {
+            return;
+        }
+    }
+    const size_t move_n = (anc->count < SYNC_MAX_RECENT_ANCESTORS)
+        ? anc->count : (SYNC_MAX_RECENT_ANCESTORS - 1U);
+    if (move_n > 0U) {
+        memmove(&anc->hashes[1], &anc->hashes[0], move_n * sizeof(anc->hashes[0]));
+    }
+    memcpy(anc->hashes[0], sha, 65U);
+    if (anc->count < SYNC_MAX_RECENT_ANCESTORS) {
+        anc->count++;
+    }
+}
+
+static void resolve_lca_base(
+    const scratch_peer_store_t *store,
+    const ancestor_list_t *local_ancestors,
     const ancestor_list_t *remote_ancestors,
     char **out_base,
     size_t *out_len
@@ -1385,107 +1803,94 @@ static void resolve_lca_base(
 
     *out_base = NULL;
     *out_len = 0U;
-    if (remote_ancestors != NULL) {
-        for (size_t i = 0U; i < remote_ancestors->count && i < SYNC_MAX_RECENT_ANCESTORS; ++i) {
-            if (load_base_by_sha256(store->base_store_dir, remote_ancestors->hashes[i], out_base, out_len)) {
-                return;
-            }
-        }
+    if (local_ancestors == NULL || remote_ancestors == NULL
+        || local_ancestors->count == 0U || remote_ancestors->count == 0U) {
+        return;
     }
-    (void)scratch_peer_store_load_base(store, remote_peer_id, out_base, out_len);
+    char local_json[2048];
+    char remote_json[2048];
+    serialize_ancestors_json(local_ancestors, local_json, sizeof(local_json));
+    serialize_ancestors_json(remote_ancestors, remote_json, sizeof(remote_json));
+
+    char lca_sha[65] = { 0 };
+    if (scratchsync_select_lca_json(local_json, remote_json, lca_sha, sizeof(lca_sha)) == SCRATCHSYNC_OK
+        && lca_sha[0] != '\0') {
+        (void)load_base_by_sha256(store->base_store_dir, lca_sha, out_base, out_len);
+    }
 }
 
 /* ==================== SSY1 Transport Framing with Rekey ==================== */
 
 static bool send_sync_frame(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     uint8_t msg_type,
     uint16_t flags,
     const uint8_t *payload,
     size_t payload_len
 ) {
-    assert(h != NULL);
-    assert(fd >= 0);
+    assert(w != NULL);
+    assert(w->h != NULL && w->fd >= 0 && w->cipher != NULL);
 
-    uint8_t *cipher = (uint8_t *)malloc(SCRATCHSYNC_MAX_TRANSPORT_BYTES);
-    if (cipher == NULL) {
-        return false;
-    }
     if (msg_type != SCRATCHSYNC_MSG_REKEY && msg_type != SCRATCHSYNC_MSG_BYE
-        && scratchsync_needs_rekey(h) == 1) {
+        && scratchsync_needs_rekey(w->h) == 1) {
         size_t rk_len = 0U;
         if (scratchsync_encrypt_ssy1_frame(
-                h, SCRATCHSYNC_MSG_REKEY, 0U, NULL, 0U,
-                cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &rk_len) != SCRATCHSYNC_OK
-            || !write_outer_frame(fd, cipher, rk_len, false)
-            || scratchsync_rekey_outgoing(h) != SCRATCHSYNC_OK) {
-            free(cipher);
+                w->h, SCRATCHSYNC_MSG_REKEY, 0U, NULL, 0U,
+                w->cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &rk_len) != SCRATCHSYNC_OK
+            || !write_outer_frame(w->fd, w->cipher, rk_len, false)
+            || scratchsync_rekey_outgoing(w->h) != SCRATCHSYNC_OK) {
             return false;
         }
     }
     size_t c_len = 0U;
     const int32_t rc = scratchsync_encrypt_ssy1_frame(
-        h, msg_type, flags, payload, payload_len,
-        cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &c_len
+        w->h, msg_type, flags, payload, payload_len,
+        w->cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &c_len
     );
-    const bool ok = (rc == SCRATCHSYNC_OK) && write_outer_frame(fd, cipher, c_len, false);
-    free(cipher);
-    return ok;
+    return (rc == SCRATCHSYNC_OK) && write_outer_frame(w->fd, w->cipher, c_len, false);
 }
 
 static bool recv_sync_frame(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     uint8_t *out_type,
     uint16_t *out_flags,
     uint8_t *out_payload,
     size_t out_cap,
     size_t *out_len
 ) {
-    assert(h != NULL);
-    assert(fd >= 0);
-    assert(out_type != NULL);
-    assert(out_flags != NULL);
-    assert(out_len != NULL);
+    assert(w != NULL);
+    assert(w->h != NULL && w->fd >= 0 && w->cipher != NULL);
+    assert(out_type != NULL && out_flags != NULL && out_len != NULL);
 
-    uint8_t *cipher = (uint8_t *)malloc(SCRATCHSYNC_MAX_TRANSPORT_BYTES);
-    if (cipher == NULL) {
-        return false;
-    }
-    bool ok = false;
     for (size_t step = 0U; step < SYNC_MAX_REKEY_STEPS; ++step) {
         size_t c_len = 0U;
-        if (!read_outer_frame(fd, cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &c_len, false)) {
-            break;
+        if (!read_outer_frame(w->fd, w->cipher, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &c_len, false)) {
+            return false;
         }
         uint64_t seq = 0U;
         if (scratchsync_decrypt_ssy1_frame(
-                h, cipher, c_len, out_type, out_flags, &seq, out_payload, out_cap, out_len) != SCRATCHSYNC_OK) {
-            break;
+                w->h, w->cipher, c_len, out_type, out_flags, &seq, out_payload, out_cap, out_len) != SCRATCHSYNC_OK) {
+            return false;
         }
         if (*out_type == SCRATCHSYNC_MSG_REKEY) {
-            if (scratchsync_rekey_incoming(h) != SCRATCHSYNC_OK) {
-                break;
+            if (scratchsync_rekey_incoming(w->h) != SCRATCHSYNC_OK) {
+                return false;
             }
             continue;
         }
-        ok = true;
-        break;
+        return true;
     }
-    free(cipher);
-    return ok;
+    return false;
 }
 
 /* ==================== Wire Message Encode / Decode ==================== */
 
 static bool send_hello_msg(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *peer_id,
     const char *device_name
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(peer_id != NULL);
 
     sjbuf_t jb;
@@ -1497,27 +1902,26 @@ static bool send_hello_msg(
     sjb_str(&jb, peer_id, strlen(peer_id));
     sjb_cstr(&jb, ",\"protocol_version\":1}");
     const bool ok = !jb.failed && send_sync_frame(
-        h, fd, SCRATCHSYNC_MSG_HELLO, 0U, (const uint8_t *)jb.data, jb.len
+        w, SCRATCHSYNC_MSG_HELLO, 0U, (const uint8_t *)jb.data, jb.len
     );
     sjb_free(&jb);
     return ok;
 }
 
 static bool recv_hello_msg(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *expected_peer_id,
     char *out_remote_name,
     size_t name_cap
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(expected_peer_id != NULL);
 
     uint8_t buf[2048];
     uint8_t mtype = 0U;
     uint16_t flags = 0U;
     size_t len = 0U;
-    if (!recv_sync_frame(h, fd, &mtype, &flags, buf, sizeof(buf) - 1U, &len)
+    if (!recv_sync_frame(w, &mtype, &flags, buf, sizeof(buf) - 1U, &len)
         || mtype != SCRATCHSYNC_MSG_HELLO) {
         return false;
     }
@@ -1596,14 +2000,14 @@ static void append_ancestors_json(sjbuf_t *jb, const ancestor_list_t *ancestors)
 }
 
 static bool send_offer_msg(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *vv_json,
+    const char *hlc,
     const char *sha256_hex,
     const name_list_t *attachments,
     const ancestor_list_t *ancestors
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(sha256_hex != NULL);
     assert(attachments != NULL);
 
@@ -1616,7 +2020,10 @@ static bool send_offer_msg(
         }
         sjb_str(&jb, attachments->items[i], strlen(attachments->items[i]));
     }
-    sjb_cstr(&jb, "],\"recent_ancestors\":");
+    sjb_cstr(&jb, "],\"hlc\":");
+    const char *hlc_s = (hlc != NULL) ? hlc : "";
+    sjb_str(&jb, hlc_s, strnlen(hlc_s, SCRATCHSYNC_HLC_MAX_LEN));
+    sjb_cstr(&jb, ",\"recent_ancestors\":");
     append_ancestors_json(&jb, ancestors);
     sjb_cstr(&jb, ",\"state_sha256\":");
     sjb_str(&jb, sha256_hex, strlen(sha256_hex));
@@ -1624,7 +2031,7 @@ static bool send_offer_msg(
     sjb_cstr(&jb, (vv_json != NULL && vv_json[0] == '{') ? vv_json : "{}");
     sjb_cstr(&jb, "}");
     const bool ok = !jb.failed && send_sync_frame(
-        h, fd, SCRATCHSYNC_MSG_SYNC_OFFER, 0U, (const uint8_t *)jb.data, jb.len
+        w, SCRATCHSYNC_MSG_SYNC_OFFER, 0U, (const uint8_t *)jb.data, jb.len
     );
     sjb_free(&jb);
     return ok;
@@ -1648,6 +2055,14 @@ static bool parse_offer_json(const char *json, size_t len, wire_offer_t *out) {
             ok = sjp_str_fixed(&p, out->state_sha256, sizeof(out->state_sha256));
         } else if (strcmp(key, "vv") == 0) {
             ok = sjp_capture_balanced(&p, '{', '}', out->vv_json, sizeof(out->vv_json));
+        } else if (strcmp(key, "hlc") == 0) {
+            char hbuf[128];
+            ok = sjp_str_fixed(&p, hbuf, sizeof(hbuf));
+            if (ok && hbuf[0] != '\0' && is_valid_canonical_hlc(hbuf)) {
+                memcpy(out->hlc, hbuf, SCRATCHSYNC_HLC_BUF_LEN);
+            } else if (ok) {
+                out->hlc[0] = '\0';
+            }
         } else if (strcmp(key, "attachments") == 0) {
             ok = sjp_name_array(&p, &out->attachments, SCRATCHSYNC_MAX_ATTACHMENTS_SESSION);
         } else if (strcmp(key, "recent_ancestors") == 0) {
@@ -1668,8 +2083,8 @@ static bool parse_offer_json(const char *json, size_t len, wire_offer_t *out) {
     return false;
 }
 
-static bool recv_offer_msg(ScratchSyncHandle *h, int fd, wire_offer_t *out) {
-    assert(h != NULL);
+static bool recv_offer_msg(sync_wire_ctx_t *w, wire_offer_t *out) {
+    assert(w != NULL);
     assert(out != NULL);
 
     memset(out, 0, sizeof(*out));
@@ -1682,7 +2097,7 @@ static bool recv_offer_msg(ScratchSyncHandle *h, int fd, wire_offer_t *out) {
     uint8_t mtype = 0U;
     uint16_t flags = 0U;
     size_t len = 0U;
-    bool ok = recv_sync_frame(h, fd, &mtype, &flags, buf, SYNC_MAX_CTRL_JSON - 1U, &len)
+    bool ok = recv_sync_frame(w, &mtype, &flags, buf, SYNC_MAX_CTRL_JSON - 1U, &len)
         && mtype == SCRATCHSYNC_MSG_SYNC_OFFER;
     if (ok) {
         buf[len] = 0U;
@@ -1692,8 +2107,8 @@ static bool recv_offer_msg(ScratchSyncHandle *h, int fd, wire_offer_t *out) {
     return ok;
 }
 
-static bool send_request_msg(ScratchSyncHandle *h, int fd, const wire_request_t *req) {
-    assert(h != NULL);
+static bool send_request_msg(sync_wire_ctx_t *w, const wire_request_t *req) {
+    assert(w != NULL);
     assert(req != NULL);
 
     sjbuf_t jb;
@@ -1708,7 +2123,7 @@ static bool send_request_msg(ScratchSyncHandle *h, int fd, const wire_request_t 
     sjb_cstr(&jb, "],\"want_buffer\":");
     sjb_cstr(&jb, req->want_buffer ? "true}" : "false}");
     const bool ok = !jb.failed && send_sync_frame(
-        h, fd, SCRATCHSYNC_MSG_SYNC_REQUEST, 0U, (const uint8_t *)jb.data, jb.len
+        w, SCRATCHSYNC_MSG_SYNC_REQUEST, 0U, (const uint8_t *)jb.data, jb.len
     );
     sjb_free(&jb);
     return ok;
@@ -1748,8 +2163,8 @@ static bool parse_request_json(const char *json, size_t len, wire_request_t *out
     return false;
 }
 
-static bool recv_request_msg(ScratchSyncHandle *h, int fd, wire_request_t *out) {
-    assert(h != NULL);
+static bool recv_request_msg(sync_wire_ctx_t *w, wire_request_t *out) {
+    assert(w != NULL);
     assert(out != NULL);
 
     memset(out, 0, sizeof(*out));
@@ -1760,7 +2175,7 @@ static bool recv_request_msg(ScratchSyncHandle *h, int fd, wire_request_t *out) 
     uint8_t mtype = 0U;
     uint16_t flags = 0U;
     size_t len = 0U;
-    bool ok = recv_sync_frame(h, fd, &mtype, &flags, buf, SYNC_MAX_CTRL_JSON - 1U, &len)
+    bool ok = recv_sync_frame(w, &mtype, &flags, buf, SYNC_MAX_CTRL_JSON - 1U, &len)
         && mtype == SCRATCHSYNC_MSG_SYNC_REQUEST;
     if (ok) {
         buf[len] = 0U;
@@ -1771,19 +2186,22 @@ static bool recv_request_msg(ScratchSyncHandle *h, int fd, wire_request_t *out) 
 }
 
 static bool send_buffer_msg(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *vv_json,
+    const char *hlc,
     const char *text,
     size_t text_len,
     const ancestor_list_t *ancestors
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(text_len <= SCRATCHSYNC_MAX_BUFFER_BYTES);
 
     sjbuf_t jb;
     sjb_init(&jb, text_len + 1536U, SYNC_MAX_BUFFER_JSON);
-    sjb_cstr(&jb, "{\"recent_ancestors\":");
+    sjb_cstr(&jb, "{\"hlc\":");
+    const char *hlc_s = (hlc != NULL) ? hlc : "";
+    sjb_str(&jb, hlc_s, strnlen(hlc_s, SCRATCHSYNC_HLC_MAX_LEN));
+    sjb_cstr(&jb, ",\"recent_ancestors\":");
     append_ancestors_json(&jb, ancestors);
     sjb_cstr(&jb, ",\"text\":");
     sjb_str(&jb, (text != NULL) ? text : "", text_len);
@@ -1801,7 +2219,7 @@ static bool send_buffer_msg(
         const size_t n = (rem > SYNC_CHUNK_BYTES) ? SYNC_CHUNK_BYTES : rem;
         const bool is_final = (off + n >= jb.len);
         const uint16_t flags = is_final ? 0x0002U : 0x0001U;
-        if (!send_sync_frame(h, fd, SCRATCHSYNC_MSG_SYNC_BUFFER, flags, (const uint8_t *)(jb.data + off), n)) {
+        if (!send_sync_frame(w, SCRATCHSYNC_MSG_SYNC_BUFFER, flags, (const uint8_t *)(jb.data + off), n)) {
             ok = false;
             break;
         }
@@ -1838,6 +2256,14 @@ static bool parse_buffer_json(const char *json, size_t len, wire_buffer_t *out) 
             has_text = ok;
         } else if (strcmp(key, "vv") == 0) {
             ok = sjp_capture_balanced(&p, '{', '}', out->vv_json, sizeof(out->vv_json));
+        } else if (strcmp(key, "hlc") == 0) {
+            char hbuf[128];
+            ok = sjp_str_fixed(&p, hbuf, sizeof(hbuf));
+            if (ok && hbuf[0] != '\0' && is_valid_canonical_hlc(hbuf)) {
+                memcpy(out->hlc, hbuf, SCRATCHSYNC_HLC_BUF_LEN);
+            } else if (ok) {
+                out->hlc[0] = '\0';
+            }
         } else if (strcmp(key, "recent_ancestors") == 0) {
             ok = sjp_ancestor_array(&p, &out->recent_ancestors);
         } else {
@@ -1861,8 +2287,8 @@ static bool parse_buffer_json(const char *json, size_t len, wire_buffer_t *out) 
     return false;
 }
 
-static bool recv_buffer_msg(ScratchSyncHandle *h, int fd, wire_buffer_t *out) {
-    assert(h != NULL);
+static bool recv_buffer_msg(sync_wire_ctx_t *w, wire_buffer_t *out) {
+    assert(w != NULL);
     assert(out != NULL);
 
     sjbuf_t assembled;
@@ -1878,7 +2304,7 @@ static bool recv_buffer_msg(ScratchSyncHandle *h, int fd, wire_buffer_t *out) {
         uint8_t mtype = 0U;
         uint16_t flags = 0U;
         size_t clen = 0U;
-        if (!recv_sync_frame(h, fd, &mtype, &flags, chunk, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &clen)
+        if (!recv_sync_frame(w, &mtype, &flags, chunk, SCRATCHSYNC_MAX_TRANSPORT_BYTES, &clen)
             || mtype != SCRATCHSYNC_MSG_SYNC_BUFFER) {
             break;
         }
@@ -1897,8 +2323,8 @@ static bool recv_buffer_msg(ScratchSyncHandle *h, int fd, wire_buffer_t *out) {
     return ok;
 }
 
-static bool send_ack_msg(ScratchSyncHandle *h, int fd, const char *sha256_hex, const char *vv_json) {
-    assert(h != NULL);
+static bool send_ack_msg(sync_wire_ctx_t *w, const char *sha256_hex, const char *vv_json) {
+    assert(w != NULL);
     assert(sha256_hex != NULL);
 
     sjbuf_t jb;
@@ -1909,7 +2335,7 @@ static bool send_ack_msg(ScratchSyncHandle *h, int fd, const char *sha256_hex, c
     sjb_cstr(&jb, (vv_json != NULL && vv_json[0] == '{') ? vv_json : "{}");
     sjb_cstr(&jb, "}");
     const bool ok = !jb.failed && send_sync_frame(
-        h, fd, SCRATCHSYNC_MSG_SYNC_ACK, 0U, (const uint8_t *)jb.data, jb.len
+        w, SCRATCHSYNC_MSG_SYNC_ACK, 0U, (const uint8_t *)jb.data, jb.len
     );
     sjb_free(&jb);
     return ok;
@@ -1933,7 +2359,7 @@ static int open_att_tmp_at(int dirfd, char tmp_name[32]) {
         if (n < 0 || (size_t)n >= 32U) {
             return -1;
         }
-        const int fd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600U);
+        const int fd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600U);
         if (fd >= 0) {
             return fd;
         }
@@ -1957,7 +2383,7 @@ static bool atomic_write_attachment(
         return false;
     }
     (void)mkdir(attach_dir, 0700U);
-    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return false;
     }
@@ -1999,7 +2425,7 @@ static size_t compute_attachment_dir_bytes(const char *attach_dir) {
     assert(attach_dir != NULL);
     _Static_assert(SCRATCHSYNC_MAX_ATTACHMENT_QUOTA > 0U, "quota must be positive");
 
-    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return 0U;
     }
@@ -2048,11 +2474,11 @@ static bool read_local_attachment(
     if (scratchsync_validate_attachment_name(name) != 1) {
         return false;
     }
-    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    const int dirfd = open(attach_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd < 0) {
         return false;
     }
-    const int afd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW);
+    const int afd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     (void)close(dirfd);
     if (afd < 0) {
         return false;
@@ -2091,12 +2517,11 @@ static bool read_local_attachment(
 }
 
 static bool send_one_attachment(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *attach_dir,
     const char *name
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(attach_dir != NULL);
     assert(name != NULL);
 
@@ -2114,12 +2539,12 @@ static bool send_one_attachment(
     char hdr_json[256];
     const int hn = snprintf(hdr_json, sizeof(hdr_json), "{\"name\":\"%s\"}", name);
     bool ok = (hn > 0 && (size_t)hn < sizeof(hdr_json))
-        && send_sync_frame(h, fd, SCRATCHSYNC_MSG_WANT_ATTACH, 0U, (const uint8_t *)hdr_json, (size_t)hn);
+        && send_sync_frame(w, SCRATCHSYNC_MSG_WANT_ATTACH, 0U, (const uint8_t *)hdr_json, (size_t)hn);
 
     size_t off = 0U;
     for (size_t chunk = 0U; ok && off < total && chunk < SYNC_MAX_ATTACH_CHUNKS; ++chunk) {
         const size_t n = ((total - off) > SYNC_CHUNK_BYTES) ? SYNC_CHUNK_BYTES : (total - off);
-        ok = send_sync_frame(h, fd, SCRATCHSYNC_MSG_ATTACH_CHUNK, 0U, buf + off, n);
+        ok = send_sync_frame(w, SCRATCHSYNC_MSG_ATTACH_CHUNK, 0U, buf + off, n);
         off += n;
     }
     free(buf);
@@ -2131,7 +2556,7 @@ static bool send_one_attachment(
         total, name, sha_hex
     );
     return ok && (off == total) && (dn > 0 && (size_t)dn < sizeof(done_json))
-        && send_sync_frame(h, fd, SCRATCHSYNC_MSG_ATTACH_DONE, 0U, (const uint8_t *)done_json, (size_t)dn);
+        && send_sync_frame(w, SCRATCHSYNC_MSG_ATTACH_DONE, 0U, (const uint8_t *)done_json, (size_t)dn);
 }
 
 static bool parse_attach_meta_json(
@@ -2198,10 +2623,17 @@ static bool append_attach_chunk(
         || flen > SCRATCHSYNC_MAX_ATTACHMENT_QUOTA - *quota_used) {
         return false;
     }
-    if (*dlen + flen > *dcap) {
-        const size_t ncap = (*dlen + flen + 4096U > SCRATCHSYNC_MAX_ATTACHMENT_BYTES)
-            ? SCRATCHSYNC_MAX_ATTACHMENT_BYTES
-            : (*dlen + flen + 4096U);
+    const size_t needed = *dlen + flen;
+    if (needed > *dcap) {
+        size_t ncap = (*dcap > 0U) ? *dcap : 65536U;
+        for (size_t i = 0U; i < 32U && ncap < needed; ++i) {
+            ncap = (ncap > SCRATCHSYNC_MAX_ATTACHMENT_BYTES / 2U)
+                ? SCRATCHSYNC_MAX_ATTACHMENT_BYTES
+                : (ncap * 2U);
+        }
+        if (ncap < needed) {
+            ncap = needed;
+        }
         uint8_t *nb = (uint8_t *)realloc(*data, ncap);
         if (nb == NULL) {
             return false;
@@ -2250,13 +2682,12 @@ static bool verify_and_store_attachment(
 }
 
 static bool recv_one_attachment(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *attach_dir,
     const char *expected_name,
     size_t *quota_used
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(expected_name != NULL);
     assert(quota_used != NULL);
 
@@ -2273,7 +2704,7 @@ static bool recv_one_attachment(
     char hdr_name[SYNC_ATTACH_NAME_MAX];
     char hdr_sha[65];
     uint64_t hdr_bytes = 0U;
-    if (!recv_sync_frame(h, fd, &mtype, &flags, frame, SCRATCHSYNC_MAX_TRANSPORT_BYTES - 1U, &flen)
+    if (!recv_sync_frame(w, &mtype, &flags, frame, SCRATCHSYNC_MAX_TRANSPORT_BYTES - 1U, &flen)
         || mtype != SCRATCHSYNC_MSG_WANT_ATTACH
         || !parse_attach_meta_json(frame, flen, hdr_name, hdr_sha, &hdr_bytes)
         || strcmp(hdr_name, expected_name) != 0) {
@@ -2286,7 +2717,7 @@ static bool recv_one_attachment(
     size_t dcap = 0U;
     bool finished = false;
     for (size_t step = 0U; step < SYNC_MAX_ATTACH_CHUNKS; ++step) {
-        if (!recv_sync_frame(h, fd, &mtype, &flags, frame, SCRATCHSYNC_MAX_TRANSPORT_BYTES - 1U, &flen)) {
+        if (!recv_sync_frame(w, &mtype, &flags, frame, SCRATCHSYNC_MAX_TRANSPORT_BYTES - 1U, &flen)) {
             break;
         }
         if (mtype == SCRATCHSYNC_MSG_ATTACH_CHUNK) {
@@ -2307,14 +2738,13 @@ static bool recv_one_attachment(
 }
 
 static bool exchange_attachments(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     const char *attach_dir,
     const name_list_t *send_list,
     const name_list_t *recv_list,
     bool receive_first
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(send_list != NULL);
     assert(recv_list != NULL);
 
@@ -2323,13 +2753,13 @@ static bool exchange_attachments(
         const bool do_recv = receive_first ? (pass == 0U) : (pass == 1U);
         if (do_recv) {
             for (size_t i = 0U; i < recv_list->count && i < SCRATCHSYNC_MAX_ATTACHMENTS_SESSION; ++i) {
-                if (!recv_one_attachment(h, fd, attach_dir, recv_list->items[i], &quota)) {
+                if (!recv_one_attachment(w, attach_dir, recv_list->items[i], &quota)) {
                     return false;
                 }
             }
         } else {
             for (size_t i = 0U; i < send_list->count && i < SCRATCHSYNC_MAX_ATTACHMENTS_SESSION; ++i) {
-                if (!send_one_attachment(h, fd, attach_dir, send_list->items[i])) {
+                if (!send_one_attachment(w, attach_dir, send_list->items[i])) {
                     return false;
                 }
             }
@@ -2340,24 +2770,25 @@ static bool exchange_attachments(
 
 /* ==================== Deterministic Merge Application ==================== */
 
-static bool persist_smr1_outcome(
-    scratch_peer_store_t *store,
-    const scratch_xdg_paths_t *paths,
-    scratch_format_mode_t fmt,
-    const char *remote_peer_id,
-    const char *cur_text,
-    size_t cur_len,
-    const uint8_t *smr,
-    size_t res_len,
-    bool persist_vv_directly,
-    sync_session_result_t *res
-) {
-    assert(store != NULL);
-    assert(smr != NULL);
-    assert(res != NULL);
+typedef struct {
+    uint8_t outcome;
+    uint8_t changed_flag;
+    const char *winner;
+    size_t w_len;
+    const char *merged_vv;
+    size_t v_len;
+    const char *loser;
+    size_t l_len;
+    size_t h_len;
+} smr1_view_t;
 
-    const uint8_t outcome = smr[4];
-    const uint8_t changed_flag = smr[5];
+static bool parse_smr1_view(const uint8_t *smr, size_t res_len, smr1_view_t *out) {
+    assert(smr != NULL);
+    assert(out != NULL);
+
+    if (res_len < SCRATCHSYNC_MERGE_RESULT_HEADER_LEN || memcmp(smr, "SMR1", 4U) != 0) {
+        return false;
+    }
     const size_t w_len = (size_t)read_u32_be(smr + 8);
     const size_t v_len = (size_t)read_u32_be(smr + 12);
     const size_t l_len = (size_t)read_u32_be(smr + 16);
@@ -2367,65 +2798,143 @@ static bool persist_smr1_outcome(
         || SCRATCHSYNC_MERGE_RESULT_HEADER_LEN + w_len + v_len + l_len + h_len > res_len) {
         return false;
     }
+    out->outcome = smr[4];
+    out->changed_flag = smr[5];
+    out->winner = (const char *)(smr + SCRATCHSYNC_MERGE_RESULT_HEADER_LEN);
+    out->w_len = w_len;
+    out->merged_vv = out->winner + w_len;
+    out->v_len = v_len;
+    out->loser = out->merged_vv + v_len;
+    out->l_len = l_len;
+    out->h_len = h_len;
+    return true;
+}
 
-    const char *winner = (const char *)(smr + SCRATCHSYNC_MERGE_RESULT_HEADER_LEN);
-    const char *merged_vv = winner + w_len;
-    const char *loser = merged_vv + v_len;
+static void compute_max_hlc(
+    const char *hlc_a,
+    const char *hlc_b,
+    char out_hlc[SCRATCHSYNC_HLC_BUF_LEN]
+) {
+    assert(out_hlc != NULL);
+    _Static_assert(SCRATCHSYNC_HLC_BUF_LEN == 55U, "HLC buf len must be 55");
 
-    if (v_len > 0U && v_len < sizeof(res->merged_vv)) {
-        memcpy(res->merged_vv, merged_vv, v_len);
-        res->merged_vv[v_len] = '\0';
+    const char *a = (hlc_a != NULL && is_valid_canonical_hlc(hlc_a)) ? hlc_a : "";
+    const char *b = (hlc_b != NULL && is_valid_canonical_hlc(hlc_b)) ? hlc_b : "";
+    const char *winner = (strcmp(a, b) >= 0) ? a : b;
+    (void)snprintf(out_hlc, SCRATCHSYNC_HLC_BUF_LEN, "%s", winner);
+}
+
+static void archive_merge_conflict(
+    const scratch_xdg_paths_t *paths,
+    const char *loser,
+    size_t l_len,
+    size_t h_len,
+    sync_session_result_t *res
+) {
+    assert(paths != NULL);
+    assert(res != NULL);
+    char reason[48];
+    if (h_len > 0U && h_len <= 32U) {
+        char hbuf[33];
+        memcpy(hbuf, loser + l_len, h_len);
+        hbuf[h_len] = '\0';
+        (void)snprintf(reason, sizeof(reason), "conflict_%s", hbuf);
+    } else {
+        (void)snprintf(reason, sizeof(reason), "conflict");
+    }
+    (void)scratch_storage_archive_snapshot(
+        paths, reason, loser, l_len,
+        res->conflict_archive, sizeof(res->conflict_archive)
+    );
+    res->conflict = true;
+}
+
+static bool persist_smr1_outcome(
+    scratch_peer_store_t *store,
+    const scratch_xdg_paths_t *paths,
+    scratch_format_mode_t fmt,
+    const char *remote_peer_id,
+    bool pin_peer_base,
+    const char *cur_text,
+    size_t cur_len,
+    const char *local_hlc,
+    const char *remote_hlc,
+    const uint8_t *smr,
+    size_t res_len,
+    bool persist_vv_directly,
+    sync_session_result_t *res
+) {
+    assert(store != NULL);
+    assert(smr != NULL && res != NULL);
+
+    smr1_view_t v;
+    if (!parse_smr1_view(smr, res_len, &v)) {
+        return false;
+    }
+    if (v.v_len > 0U && v.v_len < sizeof(res->merged_vv)) {
+        memcpy(res->merged_vv, v.merged_vv, v.v_len);
+        res->merged_vv[v.v_len] = '\0';
         res->has_merged_vv = true;
     }
-    if (persist_vv_directly) {
-        (void)scratch_peer_store_set_vv(store, merged_vv, v_len);
+    compute_max_hlc(local_hlc, remote_hlc, res->merged_hlc);
+    res->has_merged_hlc = (res->merged_hlc[0] != '\0');
+    (void)scratch_peer_store_save_base(
+        store, pin_peer_base ? remote_peer_id : NULL, v.winner, v.w_len
+    );
+    if (compute_buffer_sha256_hex(v.winner, v.w_len, res->post_merge_sha)) {
+        res->has_post_merge_sha = true;
     }
-    (void)scratch_peer_store_save_base(store, remote_peer_id, winner, w_len);
-
-    const bool differs = (w_len != cur_len) || (w_len > 0U && memcmp(winner, cur_text, w_len) != 0);
-    if (changed_flag != 0U || differs) {
-        if (scratch_storage_save_buffer(paths, fmt, winner, w_len) != SCRATCH_STORAGE_OK) {
+    if (persist_vv_directly) {
+        if (res->has_merged_hlc) {
+            (void)scratch_peer_store_absorb_hlc_mem(store, res->merged_hlc);
+        }
+        (void)scratch_peer_store_set_vv(store, v.merged_vv, v.v_len);
+        if (res->has_post_merge_sha) {
+            memcpy(store->last_known_disk_sha, res->post_merge_sha, sizeof(store->last_known_disk_sha));
+            store->last_known_vv_counter = scratch_peer_store_local_vv_counter(store);
+        }
+        (void)scratch_peer_store_save_state(store);
+    }
+    const bool differs = (v.w_len != cur_len) || (v.w_len > 0U && memcmp(v.winner, cur_text, v.w_len) != 0);
+    if (v.changed_flag != 0U || differs) {
+        if (scratch_storage_save_buffer(paths, fmt, v.winner, v.w_len) != SCRATCH_STORAGE_OK) {
             return false;
         }
         res->changed = true;
     }
-    if (outcome == SCRATCHSYNC_MERGE_OUTCOME_CONFLICT) {
-        char reason[48];
-        if (h_len > 0U && h_len <= 32U) {
-            char hbuf[33];
-            memcpy(hbuf, loser + l_len, h_len);
-            hbuf[h_len] = '\0';
-            (void)snprintf(reason, sizeof(reason), "conflict_%s", hbuf);
-        } else {
-            (void)snprintf(reason, sizeof(reason), "conflict");
-        }
-        (void)scratch_storage_archive_snapshot(
-            paths, reason, loser, l_len,
-            res->conflict_archive, sizeof(res->conflict_archive)
-        );
-        res->conflict = true;
+    if (v.outcome == SCRATCHSYNC_MERGE_OUTCOME_CONFLICT) {
+        archive_merge_conflict(paths, v.loser, v.l_len, v.h_len, res);
     }
     return true;
 }
 
-static void refresh_local_vv_for_cas(
+static void refresh_local_vv_and_hlc_for_cas(
     scratch_sync_net_t *net,
     const scratch_peer_store_t *store,
     const char *pre_vv,
-    char out_vv[SCRATCH_VV_JSON_MAX]
+    const char *pre_hlc,
+    char out_vv[SCRATCH_VV_JSON_MAX],
+    char out_hlc[SCRATCHSYNC_HLC_BUF_LEN]
 ) {
     assert(store != NULL);
-    assert(out_vv != NULL);
+    assert(out_vv != NULL && out_hlc != NULL);
 
-    (void)snprintf(out_vv, SCRATCH_VV_JSON_MAX, "%s", (pre_vv != NULL && pre_vv[0] == '{') ? pre_vv : "{}");
+    const char *clean_pre_vv = (pre_vv != NULL && pre_vv[0] == '{') ? pre_vv : "{}";
+    const char *clean_pre_hlc = (pre_hlc != NULL && is_valid_canonical_hlc(pre_hlc)) ? pre_hlc : "";
+    (void)snprintf(out_vv, SCRATCH_VV_JSON_MAX, "%s", clean_pre_vv);
+    (void)snprintf(out_hlc, SCRATCHSYNC_HLC_BUF_LEN, "%s", clean_pre_hlc);
+
     if (net != NULL) {
         pthread_mutex_lock(&net->lock);
         if (net->store.local_vv_json[0] == '{') {
             (void)snprintf(out_vv, SCRATCH_VV_JSON_MAX, "%s", net->store.local_vv_json);
         }
+        if (net->store.local_hlc[0] != '\0' && is_valid_canonical_hlc(net->store.local_hlc)) {
+            (void)snprintf(out_hlc, SCRATCHSYNC_HLC_BUF_LEN, "%s", net->store.local_hlc);
+        }
         pthread_mutex_unlock(&net->lock);
     } else {
-        const int fd = open(store->vv_file, O_RDONLY | O_NOFOLLOW);
+        const int fd = open(store->vv_file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd >= 0) {
             char disk_vv[SCRATCH_VV_JSON_MAX];
             const ssize_t n = read(fd, disk_vv, sizeof(disk_vv) - 1U);
@@ -2436,44 +2945,146 @@ static void refresh_local_vv_for_cas(
             }
         }
     }
-    if (pre_vv == NULL || strcmp(out_vv, pre_vv) == 0) {
+    const uint64_t pre_ctr = extract_vv_counter(clean_pre_vv, store->identity.peer_id);
+    const uint64_t cur_ctr = extract_vv_counter(out_vv, store->identity.peer_id);
+    if (cur_ctr <= pre_ctr) {
         bump_vv_json_local(store->identity.peer_id, out_vv, SCRATCH_VV_JSON_MAX);
+    }
+    if (out_hlc[0] == '\0' || strcmp(out_hlc, clean_pre_hlc) <= 0) {
+        char ticked[SCRATCHSYNC_HLC_BUF_LEN];
+        const char *seed = (clean_pre_hlc[0] != '\0') ? clean_pre_hlc : NULL;
+        if (scratchsync_hlc_tick(seed, now_unix_ms_sync(), store->identity.peer_id,
+                                 ticked, sizeof(ticked)) == SCRATCHSYNC_OK) {
+            memcpy(out_hlc, ticked, SCRATCHSYNC_HLC_BUF_LEN);
+        }
     }
 }
 
-static uint8_t *run_smr1_merge(
-    const scratch_peer_store_t *store,
+static uint8_t *run_smr2_merge_parts(
+    const char *local_peer_id,
     const char *remote_peer_id,
     const char *cur_text,
     size_t cur_len,
     const char *cur_vv,
-    const wire_buffer_t *remote_buf,
+    const char *cur_hlc,
+    const char *rem_text,
+    size_t rem_len,
+    const char *rem_vv,
+    const char *rem_hlc,
     const char *base_text,
-    size_t base_len,
     size_t *out_len
 ) {
-    assert(store != NULL);
-    assert(remote_buf != NULL);
+    assert(local_peer_id != NULL && remote_peer_id != NULL);
     assert(out_len != NULL);
 
     *out_len = 0U;
-    uint8_t *smr = scratchsync_merge_text(
-        store->identity.peer_id,
-        (const uint8_t *)((cur_text != NULL) ? cur_text : ""), cur_len,
-        (const uint8_t *)cur_vv, strlen(cur_vv),
-        remote_peer_id,
-        (const uint8_t *)((remote_buf->text != NULL) ? remote_buf->text : ""),
-        remote_buf->text_len,
-        (const uint8_t *)remote_buf->vv_json, strlen(remote_buf->vv_json),
-        (const uint8_t *)base_text, base_len,
-        out_len
-    );
-    if (smr != NULL && (*out_len < SCRATCHSYNC_MERGE_RESULT_HEADER_LEN || memcmp(smr, "SMR1", 4U) != 0)) {
-        scratchsync_free_bytes(smr, *out_len);
-        *out_len = 0U;
+    const char *lt = (cur_text != NULL) ? cur_text : "";
+    const char *rt = (rem_text != NULL) ? rem_text : "";
+    const char *lh = (cur_hlc != NULL && is_valid_canonical_hlc(cur_hlc)) ? cur_hlc : "";
+    const char *rh = (rem_hlc != NULL && is_valid_canonical_hlc(rem_hlc)) ? rem_hlc : "";
+    const size_t init_cap = cur_len + rem_len + 8192U;
+    uint8_t *buf = (uint8_t *)malloc(init_cap);
+    if (buf == NULL) {
         return NULL;
     }
-    return smr;
+    size_t req_len = 0U;
+    int32_t rc = scratchsync_merge_text_v2(
+        local_peer_id, lt, cur_vv, lh,
+        remote_peer_id, rt, rem_vv, rh,
+        base_text, buf, init_cap, &req_len
+    );
+    if (rc == SCRATCHSYNC_ERR_BUFFER_TOO_SMALL && req_len > init_cap
+        && req_len <= (SCRATCHSYNC_MAX_BUFFER_BYTES * 3U + 65536U)) {
+        uint8_t *grown = (uint8_t *)realloc(buf, req_len);
+        if (grown == NULL) {
+            free(buf);
+            return NULL;
+        }
+        buf = grown;
+        rc = scratchsync_merge_text_v2(
+            local_peer_id, lt, cur_vv, lh,
+            remote_peer_id, rt, rem_vv, rh,
+            base_text, buf, req_len, &req_len
+        );
+    }
+    if (rc != SCRATCHSYNC_OK || req_len < SCRATCHSYNC_MERGE_RESULT_HEADER_LEN
+        || memcmp(buf, "SMR1", 4U) != 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = req_len;
+    return buf;
+}
+
+static uint8_t *run_cas_remerge_step(
+    scratch_sync_net_t *net,
+    const scratch_peer_store_t *store,
+    const scratch_xdg_paths_t *paths,
+    const char *remote_peer_id,
+    const char *local_text,
+    const char *local_vv,
+    const char *local_hlc,
+    const char *remote_hlc,
+    const uint8_t *initial_smr,
+    size_t initial_len,
+    const char *disk_text,
+    size_t disk_len,
+    char out_cas_hlc[SCRATCHSYNC_HLC_BUF_LEN],
+    char out_initial_hlc[SCRATCHSYNC_HLC_BUF_LEN],
+    size_t *out_cas_len,
+    sync_session_result_t *res
+) {
+    assert(store != NULL && paths != NULL);
+    assert(initial_smr != NULL && out_cas_len != NULL && res != NULL);
+
+    *out_cas_len = 0U;
+    smr1_view_t init_v;
+    if (!parse_smr1_view(initial_smr, initial_len, &init_v)
+        || init_v.v_len >= SCRATCH_VV_JSON_MAX) {
+        return NULL;
+    }
+    if (init_v.outcome == SCRATCHSYNC_MERGE_OUTCOME_CONFLICT) {
+        archive_merge_conflict(paths, init_v.loser, init_v.l_len, init_v.h_len, res);
+    }
+    compute_max_hlc(local_hlc, remote_hlc, out_initial_hlc);
+    (void)scratch_peer_store_save_base(store, remote_peer_id, init_v.winner, init_v.w_len);
+
+    char *init_winner_str = (char *)malloc(init_v.w_len + 1U);
+    if (init_winner_str == NULL) {
+        return NULL;
+    }
+    if (init_v.w_len > 0U) {
+        memcpy(init_winner_str, init_v.winner, init_v.w_len);
+    }
+    init_winner_str[init_v.w_len] = '\0';
+
+    char init_vv[SCRATCH_VV_JSON_MAX];
+    if (init_v.v_len > 0U) {
+        memcpy(init_vv, init_v.merged_vv, init_v.v_len);
+        init_vv[init_v.v_len] = '\0';
+    } else {
+        (void)snprintf(init_vv, sizeof(init_vv), "{}");
+    }
+
+    char cas_vv[SCRATCH_VV_JSON_MAX];
+    refresh_local_vv_and_hlc_for_cas(net, store, local_vv, local_hlc, cas_vv, out_cas_hlc);
+    uint8_t *cas_smr = run_smr2_merge_parts(
+        store->identity.peer_id, remote_peer_id,
+        (disk_text != NULL) ? disk_text : "", disk_len, cas_vv, out_cas_hlc,
+        init_winner_str, init_v.w_len, init_vv, out_initial_hlc,
+        (local_text != NULL) ? local_text : "", out_cas_len
+    );
+    free(init_winner_str);
+    return cas_smr;
+}
+
+static void request_cas_followup_sync(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+    pthread_mutex_lock(&net->lock);
+    net->sync_requested = true;
+    pthread_mutex_unlock(&net->lock);
+    wake_worker_pipe(net);
 }
 
 static bool apply_remote_merge(
@@ -2486,60 +3097,69 @@ static bool apply_remote_merge(
     size_t local_len,
     const char *pre_sync_sha,
     const char *local_vv,
+    const char *local_hlc,
+    const ancestor_list_t *local_ancestors,
     const wire_buffer_t *remote_buf,
     sync_session_result_t *res
 ) {
-    assert(store != NULL);
-    assert(paths != NULL);
-    assert(remote_peer_id != NULL);
-    assert(remote_buf != NULL);
+    assert(store != NULL && paths != NULL);
+    assert(remote_peer_id != NULL && remote_buf != NULL);
 
     char *base_text = NULL;
     size_t base_len = 0U;
-    resolve_lca_base(store, remote_peer_id, &remote_buf->recent_ancestors, &base_text, &base_len);
+    resolve_lca_base(store, local_ancestors, &remote_buf->recent_ancestors, &base_text, &base_len);
+    if (net != NULL) {
+        pthread_mutex_lock(&net->merge_lock);
+    }
 
-    size_t res_len = 0U;
-    uint8_t *smr = run_smr1_merge(
-        store, remote_peer_id, local_text, local_len, local_vv,
-        remote_buf, base_text, base_len, &res_len
+    size_t init_len = 0U;
+    uint8_t *init_smr = run_smr2_merge_parts(
+        store->identity.peer_id, remote_peer_id, local_text, local_len, local_vv, local_hlc,
+        remote_buf->text, remote_buf->text_len, remote_buf->vv_json, remote_buf->hlc,
+        base_text, &init_len
     );
-
     char *disk_text = NULL;
     size_t disk_len = 0U;
     char disk_sha[65] = { 0 };
-    const char *commit_text = local_text;
-    size_t commit_len = local_len;
-
-    if (smr != NULL
+    uint8_t *cas_smr = NULL;
+    size_t cas_len = 0U;
+    char cas_hlc[SCRATCHSYNC_HLC_BUF_LEN] = { 0 };
+    char init_hlc[SCRATCHSYNC_HLC_BUF_LEN] = { 0 };
+    bool did_cas = false;
+    if (init_smr != NULL
         && scratch_storage_load_buffer(paths, fmt, &disk_text, &disk_len) == SCRATCH_STORAGE_OK
         && compute_buffer_sha256_hex(disk_text, disk_len, disk_sha)
         && strcmp(disk_sha, pre_sync_sha) != 0) {
-        scratchsync_free_bytes(smr, res_len);
-        char cas_vv[SCRATCH_VV_JSON_MAX];
-        refresh_local_vv_for_cas(net, store, local_vv, cas_vv);
-        const char *cas_base = (base_text != NULL) ? base_text : local_text;
-        const size_t cas_base_len = (base_text != NULL) ? base_len : local_len;
-        smr = run_smr1_merge(
-            store, remote_peer_id, disk_text, disk_len, cas_vv,
-            remote_buf, cas_base, cas_base_len, &res_len
+        did_cas = true;
+        cas_smr = run_cas_remerge_step(
+            net, store, paths, remote_peer_id, local_text, local_vv, local_hlc, remote_buf->hlc,
+            init_smr, init_len, disk_text, disk_len, cas_hlc, init_hlc, &cas_len, res
         );
-        commit_text = (disk_text != NULL) ? disk_text : "";
-        commit_len = disk_len;
     }
-
-    const bool ok = (smr != NULL) && persist_smr1_outcome(
-        store, paths, fmt, remote_peer_id, commit_text, commit_len,
-        smr, res_len, (net == NULL), res
+    const uint8_t *final_smr = did_cas ? cas_smr : init_smr;
+    const bool ok = (final_smr != NULL) && persist_smr1_outcome(
+        store, paths, fmt, remote_peer_id, !did_cas,
+        did_cas ? ((disk_text != NULL) ? disk_text : "") : local_text,
+        did_cas ? disk_len : local_len, did_cas ? cas_hlc : local_hlc,
+        did_cas ? init_hlc : remote_buf->hlc, final_smr, did_cas ? cas_len : init_len,
+        (net == NULL), res
     );
+    if (net != NULL) {
+        pthread_mutex_unlock(&net->merge_lock);
+        if (ok && did_cas) {
+            request_cas_followup_sync(net);
+        }
+    }
     free(disk_text);
     free(base_text);
-    scratchsync_free_bytes(smr, res_len);
+    free(cas_smr);
+    free(init_smr);
     return ok;
 }
 
 /* ==================== Core Synchronous Pairing & Sync Exchanges ==================== */
 
-static bool run_pair_handshake_and_nonces(
+static bool run_pair_xxpsk3(
     ScratchPairHandle *h,
     int fd,
     bool is_initiator,
@@ -2575,26 +3195,68 @@ static bool run_pair_handshake_and_nonces(
             && read_outer_frame(fd, buf, sizeof(buf), &len, true)
             && (scratchpair_read_handshake(h, buf, len) == SCRATCHSYNC_OK);
     }
-    if (!ok || scratchpair_is_handshake_done(h) != 1) {
-        return false;
-    }
+    return ok && (scratchpair_is_handshake_done(h) == 1);
+}
 
+static bool run_pair_pq_exchange(ScratchPairHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t pq_in[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    uint8_t pq_out[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    size_t in_len = 0U;
+    size_t out_len = 0U;
+    if (is_initiator) {
+        return (scratchpair_build_pq_ek(h, pq_out, sizeof(pq_out), &out_len) == SCRATCHSYNC_OK)
+            && write_outer_frame(fd, pq_out, out_len, false)
+            && read_outer_frame(fd, pq_in, sizeof(pq_in), &in_len, false)
+            && (scratchpair_process_pq_ct(h, pq_in, in_len) == SCRATCHSYNC_OK);
+    }
+    return read_outer_frame(fd, pq_in, sizeof(pq_in), &in_len, false)
+        && (scratchpair_process_pq_ek_build_ct(
+                h, pq_in, in_len, pq_out, sizeof(pq_out), &out_len) == SCRATCHSYNC_OK)
+        && write_outer_frame(fd, pq_out, out_len, false);
+}
+
+static bool run_pair_nonces_and_pq(ScratchPairHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t buf[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
     uint8_t pbuf[256];
     uint8_t mtype = 0U;
     uint16_t flags = 0U;
+    size_t len = 0U;
     size_t plen = 0U;
+    bool ok = false;
+
     if (is_initiator) {
-        return (scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK)
+        ok = (scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK)
             && write_outer_frame(fd, buf, len, false)
             && read_outer_frame(fd, buf, sizeof(buf), &len, false)
             && (scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK)
             && (mtype == SCRATCHSYNC_MSG_PAIR_NONCE);
+    } else {
+        ok = read_outer_frame(fd, buf, sizeof(buf), &len, false)
+            && (scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK)
+            && (mtype == SCRATCHSYNC_MSG_PAIR_NONCE)
+            && (scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK)
+            && write_outer_frame(fd, buf, len, false);
     }
-    return read_outer_frame(fd, buf, sizeof(buf), &len, false)
-        && (scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK)
-        && (mtype == SCRATCHSYNC_MSG_PAIR_NONCE)
-        && (scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK)
-        && write_outer_frame(fd, buf, len, false);
+    return ok && run_pair_pq_exchange(h, fd, is_initiator);
+}
+
+static bool run_pair_handshake_and_nonces(
+    ScratchPairHandle *h,
+    int fd,
+    bool is_initiator,
+    const uint8_t *pre_msg1,
+    size_t pre_msg1_len
+) {
+    assert(h != NULL);
+    assert(fd >= 0);
+    return run_pair_xxpsk3(h, fd, is_initiator, pre_msg1, pre_msg1_len)
+        && run_pair_nonces_and_pq(h, fd, is_initiator);
 }
 
 static bool finalize_confirmed_pair(
@@ -2619,7 +3281,7 @@ static bool finalize_confirmed_pair(
     const bool confirmed =
         (scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_CONFIRM, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK)
         && write_outer_frame(fd, buf, len, false)
-        && read_outer_frame(fd, buf, sizeof(buf), &len, false)
+        && read_outer_frame_timeout(fd, buf, sizeof(buf), &len, false, (int)(SYNC_PAIRING_TTL_SECS * 1000U))
         && (scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK)
         && (mtype == SCRATCHSYNC_MSG_PAIR_CONFIRM);
     if (!confirmed) {
@@ -2786,6 +3448,26 @@ static void active_sync_release(scratch_sync_net_t *net, const char *peer_id, ui
     pthread_mutex_unlock(&net->lock);
 }
 
+static bool run_sync_pq_kem(ScratchSyncHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t pq_in[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    uint8_t pq_out[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    size_t in_len = 0U;
+    size_t out_len = 0U;
+    if (is_initiator) {
+        return (scratchsync_build_pq_kem_ek(h, pq_out, sizeof(pq_out), &out_len) == SCRATCHSYNC_OK)
+            && write_outer_frame(fd, pq_out, out_len, false)
+            && read_outer_frame(fd, pq_in, sizeof(pq_in), &in_len, false)
+            && (scratchsync_process_pq_kem_ct(h, pq_in, in_len) == SCRATCHSYNC_OK);
+    }
+    return read_outer_frame(fd, pq_in, sizeof(pq_in), &in_len, false)
+        && (scratchsync_process_pq_kem_ek_build_ct(
+                h, pq_in, in_len, pq_out, sizeof(pq_out), &out_len) == SCRATCHSYNC_OK)
+        && write_outer_frame(fd, pq_out, out_len, false);
+}
+
 static ScratchSyncHandle *run_sync_handshake_initiator(
     scratch_peer_store_t *store,
     int fd,
@@ -2807,7 +3489,8 @@ static ScratchSyncHandle *run_sync_handshake_initiator(
         || scratchsync_initiator_write_msg1(h, msg, sizeof(msg), &mlen) != SCRATCHSYNC_OK
         || !write_outer_frame(fd, msg, mlen, true)
         || !read_outer_frame(fd, msg, sizeof(msg), &mlen, true)
-        || scratchsync_initiator_read_msg2(h, msg, mlen) != SCRATCHSYNC_OK) {
+        || scratchsync_initiator_read_msg2(h, msg, mlen) != SCRATCHSYNC_OK
+        || !run_sync_pq_kem(h, fd, true)) {
         scratchsync_free(h);
         return NULL;
     }
@@ -2851,7 +3534,8 @@ static ScratchSyncHandle *run_sync_handshake(
     }
     if (peer == NULL
         || scratchsync_responder_accept_with_psk(h, peer->session_psk, msg, sizeof(msg), &mlen) != SCRATCHSYNC_OK
-        || !write_outer_frame(fd, msg, mlen, true)) {
+        || !write_outer_frame(fd, msg, mlen, true)
+        || !run_sync_pq_kem(h, fd, false)) {
         scratchsync_free(h);
         return NULL;
     }
@@ -2887,51 +3571,86 @@ static void compute_missing_attachments(
     }
 }
 
+static bool is_empty_vv_json(const char *vv) {
+    _Static_assert(SCRATCH_VV_JSON_MAX > 4U, "vv json cap");
+    if (vv == NULL || vv[0] == '\0') {
+        return true;
+    }
+    assert(vv != NULL);
+    return strcmp(vv, "{}") == 0;
+}
+
+static void seed_empty_vv_if_buffer_nonempty(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *store,
+    size_t local_len,
+    char local_vv[SCRATCH_VV_JSON_MAX]
+) {
+    assert(store != NULL);
+    assert(local_vv != NULL);
+
+    if (local_len == 0U || !is_empty_vv_json(local_vv) || !store->identity.loaded) {
+        return;
+    }
+    bump_vv_json_local(store->identity.peer_id, local_vv, SCRATCH_VV_JSON_MAX);
+    (void)snprintf(store->local_vv_json, sizeof(store->local_vv_json), "%s", local_vv);
+    (void)scratch_peer_store_tick_hlc_mem(store);
+    (void)scratch_peer_store_save_vv(store);
+    if (net != NULL) {
+        pthread_mutex_lock(&net->lock);
+        if (is_empty_vv_json(net->store.local_vv_json)) {
+            (void)snprintf(net->store.local_vv_json, sizeof(net->store.local_vv_json), "%s", local_vv);
+            (void)scratch_peer_store_absorb_hlc_mem(&net->store, store->local_hlc);
+            net->vv_dirty = false;
+        }
+        pthread_mutex_unlock(&net->lock);
+    }
+}
+
 static bool exchange_buffer_phase(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     bool is_initiator,
     const wire_request_t *my_req,
     const wire_request_t *peer_req,
     const char *local_vv,
+    const char *local_hlc,
     const char *local_text,
     size_t local_len,
     const ancestor_list_t *local_ancestors,
     wire_buffer_t *remote_buf
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(my_req != NULL);
     assert(peer_req != NULL);
     assert(remote_buf != NULL);
 
     if (is_initiator) {
         if (peer_req->want_buffer
-            && !send_buffer_msg(h, fd, local_vv, local_text, local_len, local_ancestors)) {
+            && !send_buffer_msg(w, local_vv, local_hlc, local_text, local_len, local_ancestors)) {
             return false;
         }
-        if (my_req->want_buffer && !recv_buffer_msg(h, fd, remote_buf)) {
+        if (my_req->want_buffer && !recv_buffer_msg(w, remote_buf)) {
             return false;
         }
         return true;
     }
-    if (my_req->want_buffer && !recv_buffer_msg(h, fd, remote_buf)) {
+    if (my_req->want_buffer && !recv_buffer_msg(w, remote_buf)) {
         return false;
     }
     if (peer_req->want_buffer
-        && !send_buffer_msg(h, fd, local_vv, local_text, local_len, local_ancestors)) {
+        && !send_buffer_msg(w, local_vv, local_hlc, local_text, local_len, local_ancestors)) {
         return false;
     }
     return true;
 }
 
 static bool exchange_ack_bye_phase(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     bool is_initiator,
     const char *local_sha,
     const char *vv_json
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(local_sha != NULL);
 
     uint8_t ack_buf[SCRATCH_VV_JSON_MAX + 512U];
@@ -2940,86 +3659,189 @@ static bool exchange_ack_bye_phase(
     size_t alen = 0U;
 
     if (is_initiator) {
-        const bool ok = send_ack_msg(h, fd, local_sha, vv_json)
-            && recv_sync_frame(h, fd, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen)
+        const bool ok = send_ack_msg(w, local_sha, vv_json)
+            && recv_sync_frame(w, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen)
             && mtype == SCRATCHSYNC_MSG_SYNC_ACK;
         if (ok) {
-            (void)send_sync_frame(h, fd, SCRATCHSYNC_MSG_BYE, 0U, NULL, 0U);
+            (void)send_sync_frame(w, SCRATCHSYNC_MSG_BYE, 0U, NULL, 0U);
         }
         return ok;
     }
-    const bool ok = recv_sync_frame(h, fd, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen)
+    const bool ok = recv_sync_frame(w, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen)
         && mtype == SCRATCHSYNC_MSG_SYNC_ACK
-        && send_ack_msg(h, fd, local_sha, vv_json);
+        && send_ack_msg(w, local_sha, vv_json);
     if (ok) {
-        (void)recv_sync_frame(h, fd, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen);
+        (void)recv_sync_frame(w, &mtype, &flags, ack_buf, sizeof(ack_buf), &alen);
     }
     return ok;
 }
 
 static bool exchange_offer_and_request(
-    ScratchSyncHandle *h,
-    int fd,
+    sync_wire_ctx_t *w,
     bool is_initiator,
     const char *local_vv,
+    const char *local_hlc,
     const char *local_sha,
     const name_list_t *local_atts,
     const ancestor_list_t *local_ancestors,
+    wire_offer_t *remote_offer,
     wire_request_t *my_req,
     wire_request_t *peer_req
 ) {
-    assert(h != NULL);
-    assert(my_req != NULL);
-    assert(peer_req != NULL);
+    assert(w != NULL);
+    assert(remote_offer != NULL);
+    assert(my_req != NULL && peer_req != NULL);
 
-    wire_offer_t remote_offer;
-    memset(&remote_offer, 0, sizeof(remote_offer));
+    memset(remote_offer, 0, sizeof(*remote_offer));
     memset(my_req, 0, sizeof(*my_req));
     memset(peer_req, 0, sizeof(*peer_req));
 
     const bool offer_ok = is_initiator
-        ? (send_offer_msg(h, fd, local_vv, local_sha, local_atts, local_ancestors)
-           && recv_offer_msg(h, fd, &remote_offer))
-        : (recv_offer_msg(h, fd, &remote_offer)
-           && send_offer_msg(h, fd, local_vv, local_sha, local_atts, local_ancestors));
+        ? (send_offer_msg(w, local_vv, local_hlc, local_sha, local_atts, local_ancestors)
+           && recv_offer_msg(w, remote_offer))
+        : (recv_offer_msg(w, remote_offer)
+           && send_offer_msg(w, local_vv, local_hlc, local_sha, local_atts, local_ancestors));
     if (!offer_ok) {
         return false;
     }
-    my_req->want_buffer = (strcmp(local_sha, remote_offer.state_sha256) != 0);
-    compute_missing_attachments(local_atts, &remote_offer.attachments, &my_req->want_attachments);
+    my_req->want_buffer = (strcmp(local_sha, remote_offer->state_sha256) != 0);
+    compute_missing_attachments(local_atts, &remote_offer->attachments, &my_req->want_attachments);
     return is_initiator
-        ? (send_request_msg(h, fd, my_req) && recv_request_msg(h, fd, peer_req))
-        : (recv_request_msg(h, fd, peer_req) && send_request_msg(h, fd, my_req));
+        ? (send_request_msg(w, my_req) && recv_request_msg(w, peer_req))
+        : (recv_request_msg(w, peer_req) && send_request_msg(w, my_req));
 }
 
 static bool exchange_hello_and_acquire_slot(
     scratch_sync_net_t *net,
-    ScratchSyncHandle *h,
+    sync_wire_ctx_t *w,
     const scratch_peer_store_t *store,
     const char *device_name,
-    int fd,
     bool is_initiator,
     uint64_t *io_slot_gen,
     sync_session_result_t *res
 ) {
-    assert(h != NULL);
+    assert(w != NULL);
     assert(store != NULL);
     assert(res != NULL);
 
     if (is_initiator) {
-        return send_hello_msg(h, fd, store->identity.peer_id, device_name)
-            && recv_hello_msg(h, fd, res->remote_id, res->remote_name, SCRATCH_PEER_NAME_MAX);
+        return send_hello_msg(w, store->identity.peer_id, device_name)
+            && recv_hello_msg(w, res->remote_id, res->remote_name, SCRATCH_PEER_NAME_MAX);
     }
-    if (!recv_hello_msg(h, fd, res->remote_id, res->remote_name, SCRATCH_PEER_NAME_MAX)) {
+    if (!recv_hello_msg(w, res->remote_id, res->remote_name, SCRATCH_PEER_NAME_MAX)) {
         return false;
     }
     if (net != NULL && io_slot_gen != NULL) {
-        *io_slot_gen = active_sync_try_acquire(net, res->remote_id, fd, false);
+        *io_slot_gen = active_sync_try_acquire(net, res->remote_id, w->fd, false);
         if (*io_slot_gen == 0U) {
             return false;
         }
     }
-    return send_hello_msg(h, fd, store->identity.peer_id, device_name);
+    return send_hello_msg(w, store->identity.peer_id, device_name);
+}
+
+static void detect_external_disk_edit_if_needed(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *store,
+    const char cur_sha[65]
+) {
+    assert(store != NULL);
+    assert(cur_sha != NULL);
+
+    const uint64_t cur_ctr = scratch_peer_store_local_vv_counter(store);
+    if (store->last_known_disk_sha[0] != '\0' && strcmp(store->last_known_disk_sha, cur_sha) != 0) {
+        if (cur_ctr <= store->last_known_vv_counter) {
+            (void)scratch_peer_store_bump_local_vv_mem(store);
+        }
+        memcpy(store->last_known_disk_sha, cur_sha, sizeof(store->last_known_disk_sha));
+        store->last_known_vv_counter = scratch_peer_store_local_vv_counter(store);
+        (void)scratch_peer_store_save_vv(store);
+        if (net != NULL) {
+            pthread_mutex_lock(&net->lock);
+            char merged[SCRATCH_VV_JSON_MAX];
+            merge_vv_json_max(net->store.local_vv_json, store->local_vv_json, merged, sizeof(merged));
+            (void)snprintf(net->store.local_vv_json, sizeof(net->store.local_vv_json), "%s", merged);
+            (void)scratch_peer_store_absorb_hlc_mem(&net->store, store->local_hlc);
+            memcpy(net->store.last_known_disk_sha, cur_sha, sizeof(net->store.last_known_disk_sha));
+            net->store.last_known_vv_counter = scratch_peer_store_local_vv_counter(&net->store);
+            pthread_mutex_unlock(&net->lock);
+        }
+    } else if (store->last_known_disk_sha[0] == '\0') {
+        memcpy(store->last_known_disk_sha, cur_sha, sizeof(store->last_known_disk_sha));
+        store->last_known_vv_counter = cur_ctr;
+    }
+}
+
+static bool load_local_sync_snapshot(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *store,
+    const scratch_xdg_paths_t *paths,
+    scratch_format_mode_t fmt,
+    const char *remote_peer_id,
+    char **out_text,
+    size_t *out_len,
+    char out_sha[65],
+    char out_vv[SCRATCH_VV_JSON_MAX],
+    char out_hlc[SCRATCHSYNC_HLC_BUF_LEN],
+    name_list_t *out_atts,
+    ancestor_list_t *out_ancestors
+) {
+    assert(store != NULL && paths != NULL);
+    assert(out_text != NULL && out_len != NULL);
+
+    if (scratch_storage_load_buffer(paths, fmt, out_text, out_len) != SCRATCH_STORAGE_OK) {
+        return false;
+    }
+    if (!compute_buffer_sha256_hex(*out_text, (*out_text != NULL) ? *out_len : 0U, out_sha)) {
+        return false;
+    }
+    detect_external_disk_edit_if_needed(net, store, out_sha);
+    (void)snprintf(
+        out_vv, SCRATCH_VV_JSON_MAX, "%s",
+        (store->local_vv_json[0] == '{') ? store->local_vv_json : "{}"
+    );
+    seed_empty_vv_if_buffer_nonempty(net, store, *out_len, out_vv);
+    (void)snprintf(
+        out_hlc, SCRATCHSYNC_HLC_BUF_LEN, "%s",
+        is_valid_canonical_hlc(store->local_hlc) ? store->local_hlc : ""
+    );
+    list_local_attachments(paths->attachments_dir, out_atts);
+    list_recent_ancestors(store->base_store_dir, out_ancestors);
+    prepend_peer_base_ancestor(store, remote_peer_id, out_ancestors);
+    return true;
+}
+
+static void record_identical_sha_metadata(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *store,
+    const char *remote_id,
+    const char *local_text,
+    size_t local_len,
+    const char *local_sha,
+    const char *local_vv,
+    const char *local_hlc,
+    const wire_offer_t *remote_offer,
+    sync_session_result_t *res
+) {
+    assert(store != NULL && remote_offer != NULL);
+    assert(res != NULL);
+
+    merge_vv_json_max(local_vv, remote_offer->vv_json, res->merged_vv, sizeof(res->merged_vv));
+    res->has_merged_vv = true;
+    compute_max_hlc(local_hlc, remote_offer->hlc, res->merged_hlc);
+    res->has_merged_hlc = (res->merged_hlc[0] != '\0');
+    memcpy(res->post_merge_sha, local_sha, sizeof(res->post_merge_sha));
+    res->has_post_merge_sha = true;
+    (void)scratch_peer_store_save_base(store, remote_id, (local_text != NULL) ? local_text : "", local_len);
+    if (net == NULL) {
+        if (res->has_merged_hlc) {
+            (void)scratch_peer_store_absorb_hlc_mem(store, res->merged_hlc);
+        }
+        (void)scratch_peer_store_set_vv(store, res->merged_vv, strlen(res->merged_vv));
+        memcpy(store->last_known_disk_sha, local_sha, sizeof(store->last_known_disk_sha));
+        store->last_known_vv_counter = scratch_peer_store_local_vv_counter(store);
+        (void)scratch_peer_store_save_state(store);
+    }
 }
 
 static bool run_sync_session_body(
@@ -3035,58 +3857,57 @@ static bool run_sync_session_body(
     sync_session_result_t *res
 ) {
     assert(h != NULL);
-    assert(store != NULL);
-    assert(res != NULL);
+    assert(store != NULL && res != NULL);
 
-    bool ok = exchange_hello_and_acquire_slot(
-        net, h, store, device_name, fd, is_initiator, io_slot_gen, res
-    );
-
+    uint8_t *cipher = (uint8_t *)malloc(SCRATCHSYNC_MAX_TRANSPORT_BYTES);
+    if (cipher == NULL) {
+        return false;
+    }
+    sync_wire_ctx_t w = { h, fd, cipher };
     char *local_text = NULL;
     size_t local_len = 0U;
     char local_sha[65] = { 0 };
     char local_vv[SCRATCH_VV_JSON_MAX] = { 0 };
-    name_list_t local_atts;
-    ancestor_list_t local_ancestors;
-    memset(&local_atts, 0, sizeof(local_atts));
-    memset(&local_ancestors, 0, sizeof(local_ancestors));
-    if (ok) {
-        ok = (scratch_storage_load_buffer(paths, fmt, &local_text, &local_len) == SCRATCH_STORAGE_OK)
-            && compute_buffer_sha256_hex(local_text, (local_text != NULL) ? local_len : 0U, local_sha);
-        (void)snprintf(local_vv, sizeof(local_vv), "%s", (store->local_vv_json[0] == '{') ? store->local_vv_json : "{}");
-        list_local_attachments(paths->attachments_dir, &local_atts);
-        list_recent_ancestors(store->base_store_dir, &local_ancestors);
-    }
+    char local_hlc[SCRATCHSYNC_HLC_BUF_LEN] = { 0 };
+    name_list_t local_atts = { 0 };
+    ancestor_list_t local_ancestors = { 0 };
+    wire_offer_t remote_offer = { 0 };
+    wire_request_t my_req = { 0 };
+    wire_request_t peer_req = { 0 };
+    wire_buffer_t remote_buf = { 0 };
 
-    wire_request_t my_req;
-    wire_request_t peer_req;
-    wire_buffer_t remote_buf;
-    memset(&my_req, 0, sizeof(my_req));
-    memset(&peer_req, 0, sizeof(peer_req));
-    memset(&remote_buf, 0, sizeof(remote_buf));
-
-    if (ok) {
-        ok = exchange_offer_and_request(
-                h, fd, is_initiator, local_vv, local_sha, &local_atts, &local_ancestors, &my_req, &peer_req)
-            && exchange_buffer_phase(
-                h, fd, is_initiator, &my_req, &peer_req, local_vv, local_text, local_len, &local_ancestors, &remote_buf);
-    }
+    bool ok = exchange_hello_and_acquire_slot(
+            net, &w, store, device_name, is_initiator, io_slot_gen, res)
+        && load_local_sync_snapshot(
+            net, store, paths, fmt, res->remote_id, &local_text, &local_len,
+            local_sha, local_vv, local_hlc, &local_atts, &local_ancestors)
+        && exchange_offer_and_request(
+            &w, is_initiator, local_vv, local_hlc, local_sha,
+            &local_atts, &local_ancestors, &remote_offer, &my_req, &peer_req)
+        && exchange_buffer_phase(
+            &w, is_initiator, &my_req, &peer_req, local_vv, local_hlc,
+            local_text, local_len, &local_ancestors, &remote_buf);
     if (ok && my_req.want_buffer) {
         ok = apply_remote_merge(
             net, store, paths, fmt, res->remote_id, (local_text != NULL) ? local_text : "", local_len,
-            local_sha, local_vv, &remote_buf, res
-        );
+            local_sha, local_vv, local_hlc, &local_ancestors, &remote_buf, res);
+    } else if (ok) {
+        record_identical_sha_metadata(
+            net, store, res->remote_id, local_text, local_len,
+            local_sha, local_vv, local_hlc, &remote_offer, res);
     }
     free(remote_buf.text);
     free(local_text);
 
-    const char *ack_vv = res->has_merged_vv ? res->merged_vv : store->local_vv_json;
-    return ok
+    const char *ack_vv = res->has_merged_vv ? res->merged_vv : local_vv;
+    const char *ack_sha = res->has_post_merge_sha ? res->post_merge_sha : local_sha;
+    ok = ok
         && exchange_attachments(
-            h, fd, paths->attachments_dir,
-            &peer_req.want_attachments, &my_req.want_attachments, !is_initiator
-        )
-        && exchange_ack_bye_phase(h, fd, is_initiator, local_sha, ack_vv);
+            &w, paths->attachments_dir,
+            &peer_req.want_attachments, &my_req.want_attachments, !is_initiator)
+        && exchange_ack_bye_phase(&w, is_initiator, ack_sha, ack_vv);
+    free(cipher);
+    return ok;
 }
 
 static bool sync_exchange_fd_internal(
@@ -3140,7 +3961,7 @@ static int bind_tcp_v6_dualstack(uint16_t port) {
     _Static_assert(SYNC_CONNECT_TIMEOUT_MS > 0, "connect timeout positive");
     _Static_assert(AF_INET6 != AF_INET, "address families distinct");
 
-    const int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    const int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
@@ -3165,7 +3986,7 @@ static int bind_tcp_v4(uint16_t port) {
     _Static_assert(SYNC_CONNECT_TIMEOUT_MS > 0, "connect timeout positive");
     _Static_assert(AF_INET != AF_INET6, "address families distinct");
 
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
@@ -3200,6 +4021,7 @@ static int open_tcp_listener(uint16_t requested_port, uint16_t *out_port) {
         return -1;
     }
     struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
     socklen_t slen = (socklen_t)sizeof(ss);
     if (getsockname(fd, (struct sockaddr *)&ss, &slen) != 0) {
         (void)close(fd);
@@ -3254,30 +4076,94 @@ static bool split_endpoint_host_port(
     return (pn > 0 && (size_t)pn < port_cap);
 }
 
-static int connect_addrinfo_nonblock(const struct addrinfo *ai) {
+static bool sync_net_is_stopping(scratch_sync_net_t *net) {
+    _Static_assert(SYNC_CONNECT_TIMEOUT_MS > 0, "connect timeout positive");
+    if (net == NULL) {
+        return false;
+    }
+    assert(net->listen_fd >= -1);
+    pthread_mutex_lock(&net->lock);
+    const bool stopping = net->stop_requested;
+    pthread_mutex_unlock(&net->lock);
+    return stopping;
+}
+
+static void drain_wake_pipe(int fd);
+
+static bool wait_connect_nonblock(int fd, scratch_sync_net_t *net) {
+    assert(fd >= 0);
+    assert(SYNC_CONNECT_TIMEOUT_MS > 0);
+
+    int wake_fd = -1;
+    if (net != NULL) {
+        pthread_mutex_lock(&net->lock);
+        wake_fd = net->wake_pipe[0];
+        pthread_mutex_unlock(&net->lock);
+    }
+
+    const uint64_t deadline = now_mono_ms() + (uint64_t)SYNC_CONNECT_TIMEOUT_MS;
+    for (size_t step = 0U; step < SYNC_MAX_IO_LOOPS; ++step) {
+        if (sync_net_is_stopping(net)) {
+            return false;
+        }
+        const int rem_ms = remaining_deadline_ms(deadline);
+        if (rem_ms <= 0) {
+            return false;
+        }
+        struct pollfd pfds[2] = { { fd, POLLOUT, 0 }, { wake_fd, POLLIN, 0 } };
+        const nfds_t nfds = (wake_fd >= 0) ? 2U : 1U;
+        const int prc = poll(pfds, nfds, rem_ms);
+        if (prc < 0 && errno == EINTR) {
+            continue;
+        }
+        if (prc <= 0) {
+            return false;
+        }
+        if (wake_fd >= 0 && ((unsigned int)pfds[1].revents
+            & ((unsigned int)POLLIN | (unsigned int)POLLHUP | (unsigned int)POLLERR)) != 0U) {
+            if (sync_net_is_stopping(net)) {
+                return false;
+            }
+            drain_wake_pipe(wake_fd);
+            if (((unsigned int)pfds[0].revents & (unsigned int)POLLOUT) == 0U) {
+                continue;
+            }
+        }
+        if (((unsigned int)pfds[0].revents
+            & ((unsigned int)POLLOUT | (unsigned int)POLLERR | (unsigned int)POLLHUP)) != 0U) {
+            int so_err = 0;
+            socklen_t elen = (socklen_t)sizeof(so_err);
+            return (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0);
+        }
+    }
+    return false;
+}
+
+static int connect_addrinfo_nonblock(const struct addrinfo *ai, scratch_sync_net_t *net) {
     assert(ai != NULL);
     assert(ai->ai_addr != NULL);
 
-    const int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) {
+    if (sync_net_is_stopping(net)) {
         return -1;
     }
-    const int fl = fcntl(fd, F_GETFL, 0);
-    if (fl < 0 || fcntl(fd, F_SETFL, (int)((unsigned int)fl | (unsigned int)O_NONBLOCK)) != 0) {
-        (void)close(fd);
+    const int fd = socket(
+        ai->ai_family,
+        (int)((unsigned int)ai->ai_socktype | (unsigned int)SOCK_CLOEXEC | (unsigned int)SOCK_NONBLOCK),
+        ai->ai_protocol
+    );
+    if (fd < 0) {
         return -1;
     }
     int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
     if (rc < 0 && errno == EINPROGRESS) {
-        struct pollfd pfd = { fd, POLLOUT, 0 };
-        const int prc = poll(&pfd, 1U, SYNC_CONNECT_TIMEOUT_MS);
-        int so_err = 0;
-        socklen_t elen = (socklen_t)sizeof(so_err);
-        if (prc == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &elen) == 0 && so_err == 0) {
-            rc = 0;
-        }
+        rc = wait_connect_nonblock(fd, net) ? 0 : -1;
     }
-    if (rc != 0 || fcntl(fd, F_SETFL, fl) != 0) {
+    if (rc != 0) {
+        (void)close(fd);
+        return -1;
+    }
+    const int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, (int)((unsigned int)fl & ~((unsigned int)O_NONBLOCK))) != 0) {
         (void)close(fd);
         return -1;
     }
@@ -3286,10 +4172,13 @@ static int connect_addrinfo_nonblock(const struct addrinfo *ai) {
     return fd;
 }
 
-static int dial_endpoint_tcp(const char *endpoint) {
+static int dial_endpoint_tcp_ex(const char *endpoint, scratch_sync_net_t *net) {
     assert(endpoint != NULL);
     _Static_assert(SCRATCH_PEER_ENDPOINT_MAX > 8U, "endpoint max too small");
 
+    if (sync_net_is_stopping(net)) {
+        return -1;
+    }
     char host[SCRATCH_PEER_ENDPOINT_MAX];
     char port_str[16];
     if (!split_endpoint_host_port(endpoint, host, sizeof(host), port_str, sizeof(port_str))) {
@@ -3307,7 +4196,10 @@ static int dial_endpoint_tcp(const char *endpoint) {
     int fd = -1;
     const struct addrinfo *cur = res;
     for (size_t i = 0U; i < 8U && cur != NULL; ++i, cur = cur->ai_next) {
-        fd = connect_addrinfo_nonblock(cur);
+        if (sync_net_is_stopping(net)) {
+            break;
+        }
+        fd = connect_addrinfo_nonblock(cur, net);
         if (fd >= 0) {
             break;
         }
@@ -3316,7 +4208,13 @@ static int dial_endpoint_tcp(const char *endpoint) {
     return fd;
 }
 
-/* ==================== Avahi mDNS Advertisement & Browsing ==================== */
+static int dial_endpoint_tcp(const char *endpoint) {
+    assert(endpoint != NULL);
+    _Static_assert(SCRATCH_PEER_ENDPOINT_MAX > 8U, "endpoint max too small");
+    return dial_endpoint_tcp_ex(endpoint, NULL);
+}
+
+/* ==================== Avahi & Built-In RFC 6762 mDNS ==================== */
 
 static void avahi_publish_service(scratch_sync_net_t *net, AvahiClient *client);
 
@@ -3356,61 +4254,230 @@ static void avahi_publish_service(scratch_sync_net_t *net, AvahiClient *client) 
         return;
     }
     char local_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char dev_name[SCRATCH_PEER_NAME_MAX];
     pthread_mutex_lock(&net->lock);
     (void)snprintf(local_id, sizeof(local_id), "%s", net->store.identity.peer_id);
+    (void)snprintf(
+        dev_name, sizeof(dev_name), "%s",
+        (net->cfg.sync_device_name[0] != '\0') ? net->cfg.sync_device_name : "scratchbuf"
+    );
     const uint16_t port = net->listen_port;
+    const bool pair_on = net->responder_pin_ready;
     pthread_mutex_unlock(&net->lock);
 
     char id_txt[48];
+    char name_txt[SCRATCH_PEER_NAME_MAX + 8U];
     const int n = snprintf(id_txt, sizeof(id_txt), "id=%s", local_id);
-    if (n <= 0 || (size_t)n >= sizeof(id_txt) || net->avahi_service_name == NULL) {
+    const int m = snprintf(name_txt, sizeof(name_txt), "name=%s", dev_name);
+    if (n <= 0 || (size_t)n >= sizeof(id_txt) || m <= 0 || (size_t)m >= sizeof(name_txt)
+        || net->avahi_service_name == NULL) {
         return;
     }
     const int rc = avahi_entry_group_add_service(
         net->avahi_group, AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, AVAHI_PUBLISH_USE_MULTICAST,
         net->avahi_service_name, SYNC_MDNS_SERVICE_TYPE, NULL, NULL,
-        port, "v=1", id_txt, (char *)NULL
+        port, "v=1", id_txt, name_txt, pair_on ? "pair=1" : (char *)NULL, (char *)NULL
     );
     if (rc == 0) {
         (void)avahi_entry_group_commit(net->avahi_group);
     }
 }
 
-static void avahi_upsert_discovered(
+static void update_mdns_pair_flag(scratch_sync_net_t *net, bool pair_active) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+
+    if (net->mdns_fallback != NULL) {
+        scratch_mdns_fallback_set_pair_active(net->mdns_fallback, pair_active);
+        return;
+    }
+    if (net->avahi_poll == NULL || net->avahi_group == NULL || net->avahi_service_name == NULL) {
+        return;
+    }
+    char local_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char dev_name[SCRATCH_PEER_NAME_MAX];
+    pthread_mutex_lock(&net->lock);
+    (void)snprintf(local_id, sizeof(local_id), "%s", net->store.identity.peer_id);
+    (void)snprintf(
+        dev_name, sizeof(dev_name), "%s",
+        (net->cfg.sync_device_name[0] != '\0') ? net->cfg.sync_device_name : "scratchbuf"
+    );
+    pthread_mutex_unlock(&net->lock);
+
+    char id_txt[48];
+    char name_txt[SCRATCH_PEER_NAME_MAX + 8U];
+    if (snprintf(id_txt, sizeof(id_txt), "id=%s", local_id) <= 0
+        || snprintf(name_txt, sizeof(name_txt), "name=%s", dev_name) <= 0) {
+        return;
+    }
+    avahi_threaded_poll_lock(net->avahi_poll);
+    if (net->avahi_group != NULL
+        && avahi_entry_group_get_state(net->avahi_group) == AVAHI_ENTRY_GROUP_ESTABLISHED) {
+        (void)avahi_entry_group_update_service_txt(
+            net->avahi_group, AVAHI_IF_UNSPEC, AVAHI_PROTO_UNSPEC, AVAHI_PUBLISH_USE_MULTICAST,
+            net->avahi_service_name, SYNC_MDNS_SERVICE_TYPE, NULL,
+            "v=1", id_txt, name_txt, pair_active ? "pair=1" : (char *)NULL, (char *)NULL
+        );
+    }
+    avahi_threaded_poll_unlock(net->avahi_poll);
+}
+
+static size_t pick_discovered_evict_slot(const scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->mdns_peer_count >= SYNC_MAX_DISCOVERED_PEERS);
+
+    size_t best = 0U;
+    uint8_t best_tier = 3U;
+    for (size_t i = 0U; i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
+        bool paired = false;
+        for (size_t p = 0U; p < net->store.peer_count && p < SCRATCHSYNC_MAX_PEERS; ++p) {
+            if (strcmp(net->store.peers[p].peer_id, net->mdns_peers[i].peer_id) == 0) {
+                paired = true;
+                break;
+            }
+        }
+        const uint8_t tier = paired ? 2U : (net->mdns_peers[i].ready_to_pair ? 1U : 0U);
+        if (tier < best_tier
+            || (tier == best_tier
+                && net->mdns_peers[i].last_seen_mono_ms < net->mdns_peers[best].last_seen_mono_ms)) {
+            best = i;
+            best_tier = tier;
+        }
+    }
+    return best;
+}
+
+static void sanitize_mdns_display_name(const char *src, char *dst, size_t dst_cap) {
+    assert(dst != NULL);
+    assert(dst_cap > 0U);
+
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t w = 0U;
+    for (size_t i = 0U; i < 1024U && src[i] != '\0' && (w + 1U) < dst_cap; ++i) {
+        const uint8_t ch = (uint8_t)src[i];
+        if (ch < 0x20U || ch == 0x7FU) {
+            continue;
+        }
+        dst[w++] = (char)ch;
+    }
+    dst[w] = '\0';
+}
+
+static void mdns_upsert_discovered(
     scratch_sync_net_t *net,
     const char *remote_id,
+    const char *display_name,
+    const char *host_ip,
+    uint16_t port,
     const char *endpoint,
-    const char *service_name
+    const char *service_name,
+    bool ready_to_pair,
+    bool removed
 ) {
     assert(net != NULL);
     assert(remote_id != NULL);
-    assert(endpoint != NULL);
 
+    bool notify_ui = false;
     pthread_mutex_lock(&net->lock);
-    if (scratch_peer_store_find_by_id(&net->store, remote_id) == NULL) {
+    if (strcmp(remote_id, net->store.identity.peer_id) == 0) {
         pthread_mutex_unlock(&net->lock);
         return;
     }
-    bool updated = false;
-    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_MDNS_PEERS; ++i) {
+    const bool is_paired = (scratch_peer_store_find_by_id(&net->store, remote_id) != NULL);
+    size_t idx = SYNC_MAX_DISCOVERED_PEERS;
+    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
         if (strcmp(net->mdns_peers[i].peer_id, remote_id) == 0) {
-            (void)snprintf(net->mdns_peers[i].endpoint, SCRATCH_PEER_ENDPOINT_MAX, "%s", endpoint);
-            (void)snprintf(net->mdns_peers[i].service_name, sizeof(net->mdns_peers[i].service_name), "%s", service_name);
-            updated = true;
+            idx = i;
             break;
         }
     }
-    if (!updated && net->mdns_peer_count < SYNC_MAX_MDNS_PEERS) {
-        mdns_peer_entry_t *e = &net->mdns_peers[net->mdns_peer_count++];
-        (void)snprintf(e->peer_id, sizeof(e->peer_id), "%s", remote_id);
-        (void)snprintf(e->endpoint, sizeof(e->endpoint), "%s", endpoint);
-        (void)snprintf(e->service_name, sizeof(e->service_name), "%s", service_name);
+    if (removed) {
+        if (idx < net->mdns_peer_count) {
+            net->mdns_peers[idx] = net->mdns_peers[net->mdns_peer_count - 1U];
+            net->mdns_peer_count--;
+            notify_ui = !is_paired;
+        }
+        pthread_mutex_unlock(&net->lock);
+        if (notify_ui) {
+            post_event_cb(net);
+        }
+        return;
     }
-    if (scratchsync_should_keep_outbound(net->store.identity.peer_id, remote_id) == 1) {
+    if (idx >= SYNC_MAX_DISCOVERED_PEERS) {
+        idx = (net->mdns_peer_count < SYNC_MAX_DISCOVERED_PEERS)
+            ? net->mdns_peer_count++ : pick_discovered_evict_slot(net);
+        notify_ui = !is_paired;
+    } else if (net->mdns_peers[idx].ready_to_pair != ready_to_pair) {
+        notify_ui = !is_paired;
+    }
+    mdns_peer_entry_t *e = &net->mdns_peers[idx];
+    (void)snprintf(e->peer_id, sizeof(e->peer_id), "%s", remote_id);
+    const char *raw_disp = (display_name != NULL && display_name[0] != '\0')
+        ? display_name : ((service_name != NULL) ? service_name : "");
+    sanitize_mdns_display_name(raw_disp, e->name, sizeof(e->name));
+    (void)snprintf(e->host, sizeof(e->host), "%s", (host_ip != NULL) ? host_ip : "");
+    (void)snprintf(e->endpoint, sizeof(e->endpoint), "%s", (endpoint != NULL) ? endpoint : "");
+    (void)snprintf(e->service_name, sizeof(e->service_name), "%s", (service_name != NULL) ? service_name : "");
+    e->port = port;
+    e->ready_to_pair = ready_to_pair;
+    e->last_seen_mono_ms = now_mono_ms();
+
+    if (is_paired && scratchsync_should_keep_outbound(net->store.identity.peer_id, remote_id) == 1) {
         net->sync_requested = true;
         wake_worker_pipe(net);
     }
     pthread_mutex_unlock(&net->lock);
+    if (notify_ui) {
+        post_event_cb(net);
+    }
+}
+
+static void on_mdns_fallback_discovered(const scratch_mdns_service_t *svc, void *user_data) {
+    assert(svc != NULL);
+    assert(user_data != NULL);
+
+    scratch_sync_net_t *net = (scratch_sync_net_t *)user_data;
+    char ep[SCRATCH_PEER_ENDPOINT_MAX] = { 0 };
+    if (!svc->removed && svc->host[0] != '\0' && svc->port > 0U) {
+        if (scratchsync_is_allowed_mdns_ip(svc->host) != 1) {
+            return;
+        }
+        const int w = (strchr(svc->host, ':') != NULL)
+            ? snprintf(ep, sizeof(ep), "[%s]:%u", svc->host, (unsigned int)svc->port)
+            : snprintf(ep, sizeof(ep), "%s:%u", svc->host, (unsigned int)svc->port);
+        if (w <= 0 || (size_t)w >= sizeof(ep)) {
+            return;
+        }
+    }
+    mdns_upsert_discovered(
+        net, svc->peer_id, svc->name, svc->host, svc->port,
+        ep, svc->instance, svc->ready_to_pair, svc->removed
+    );
+}
+
+static void extract_avahi_txt_optional(
+    AvahiStringList *txt,
+    const char *key,
+    char *out,
+    size_t out_cap
+) {
+    assert(out != NULL && out_cap > 0U);
+    assert(key != NULL);
+    out[0] = '\0';
+    AvahiStringList *item = avahi_string_list_find(txt, key);
+    if (item == NULL) {
+        return;
+    }
+    char *k = NULL;
+    char *v = NULL;
+    if (avahi_string_list_get_pair(item, &k, &v, NULL) == 0 && v != NULL) {
+        (void)snprintf(out, out_cap, "%s", v);
+    }
+    avahi_free(k);
+    avahi_free(v);
 }
 
 static void avahi_resolve_cb(
@@ -3439,23 +4506,17 @@ static void avahi_resolve_cb(
 
     scratch_sync_net_t *net = (scratch_sync_net_t *)userdata;
     if (event == AVAHI_RESOLVER_FOUND && address != NULL && txt != NULL && port > 0U) {
-        char local_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
-        pthread_mutex_lock(&net->lock);
-        (void)snprintf(local_id, sizeof(local_id), "%s", net->store.identity.peer_id);
-        pthread_mutex_unlock(&net->lock);
-
-        AvahiStringList *v_item = avahi_string_list_find(txt, "v");
-        AvahiStringList *id_item = avahi_string_list_find(txt, "id");
-        char *v_key = NULL;
-        char *v_val = NULL;
-        char *id_key = NULL;
-        char *id_val = NULL;
-        if (v_item != NULL && id_item != NULL
-            && avahi_string_list_get_pair(v_item, &v_key, &v_val, NULL) == 0
-            && avahi_string_list_get_pair(id_item, &id_key, &id_val, NULL) == 0
-            && v_val != NULL && strcmp(v_val, "1") == 0
-            && id_val != NULL && strlen(id_val) == 32U
-            && strcmp(id_val, local_id) != 0) {
+        char v_val[16] = { 0 };
+        char id_val[64] = { 0 };
+        char raw_name_val[256] = { 0 };
+        char name_val[SCRATCH_PEER_NAME_MAX] = { 0 };
+        char pair_val[16] = { 0 };
+        extract_avahi_txt_optional(txt, "v", v_val, sizeof(v_val));
+        extract_avahi_txt_optional(txt, "id", id_val, sizeof(id_val));
+        extract_avahi_txt_optional(txt, "name", raw_name_val, sizeof(raw_name_val));
+        sanitize_mdns_display_name(raw_name_val, name_val, sizeof(name_val));
+        extract_avahi_txt_optional(txt, "pair", pair_val, sizeof(pair_val));
+        if (strcmp(v_val, "1") == 0 && strlen(id_val) == 32U) {
             char ip_str[AVAHI_ADDRESS_STR_MAX];
             avahi_address_snprint(ip_str, sizeof(ip_str), address);
             if (scratchsync_is_allowed_mdns_ip(ip_str) == 1) {
@@ -3464,14 +4525,14 @@ static void avahi_resolve_cb(
                     ? snprintf(ep, sizeof(ep), "[%s]:%u", ip_str, (unsigned int)port)
                     : snprintf(ep, sizeof(ep), "%s:%u", ip_str, (unsigned int)port);
                 if (w > 0 && (size_t)w < sizeof(ep)) {
-                    avahi_upsert_discovered(net, id_val, ep, (name != NULL) ? name : "");
+                    const char *disp = (name_val[0] != '\0') ? name_val : ((name != NULL) ? name : "");
+                    mdns_upsert_discovered(
+                        net, id_val, disp, ip_str, port, ep,
+                        (name != NULL) ? name : "", (strcmp(pair_val, "1") == 0), false
+                    );
                 }
             }
         }
-        avahi_free(v_key);
-        avahi_free(v_val);
-        avahi_free(id_key);
-        avahi_free(id_val);
     }
     avahi_service_resolver_free(r);
 }
@@ -3507,6 +4568,7 @@ static void avahi_browse_cb(
             }
         }
         pthread_mutex_unlock(&net->lock);
+        post_event_cb(net);
     }
 }
 
@@ -3524,6 +4586,36 @@ static void avahi_client_cb(AvahiClient *c, AvahiClientState state, void *userda
     }
 }
 
+static void start_mdns_fallback_responder(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->listen_port > 0U);
+
+    char local_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char dev_name[SCRATCH_PEER_NAME_MAX];
+    pthread_mutex_lock(&net->lock);
+    (void)snprintf(local_id, sizeof(local_id), "%s", net->store.identity.peer_id);
+    (void)snprintf(
+        dev_name, sizeof(dev_name), "%s",
+        (net->cfg.sync_device_name[0] != '\0') ? net->cfg.sync_device_name : "scratchbuf"
+    );
+    const uint16_t port = net->listen_port;
+    const bool pair_on = net->responder_pin_ready;
+    pthread_mutex_unlock(&net->lock);
+
+    net->mdns_fallback = scratch_mdns_fallback_create(
+        local_id, dev_name, port, pair_on, on_mdns_fallback_discovered, net
+    );
+    if (net->mdns_fallback != NULL && scratch_mdns_fallback_start(net->mdns_fallback)) {
+        pthread_mutex_lock(&net->lock);
+        net->mdns_fallback_active = true;
+        net->mdns_active = true;
+        pthread_mutex_unlock(&net->lock);
+    } else {
+        scratch_mdns_fallback_destroy(net->mdns_fallback);
+        net->mdns_fallback = NULL;
+    }
+}
+
 static void start_avahi_mdns(scratch_sync_net_t *net) {
     assert(net != NULL);
     assert(net->listen_port > 0U);
@@ -3533,6 +4625,7 @@ static void start_avahi_mdns(scratch_sync_net_t *net) {
     }
     net->avahi_poll = avahi_threaded_poll_new();
     if (net->avahi_poll == NULL) {
+        start_mdns_fallback_responder(net);
         return;
     }
     const char *base_name = (net->cfg.sync_device_name[0] != '\0')
@@ -3548,6 +4641,7 @@ static void start_avahi_mdns(scratch_sync_net_t *net) {
         net->avahi_service_name = NULL;
         avahi_threaded_poll_free(net->avahi_poll);
         net->avahi_poll = NULL;
+        start_mdns_fallback_responder(net);
         return;
     }
     net->avahi_browser = avahi_service_browser_new(
@@ -3561,6 +4655,10 @@ static void stop_avahi_mdns(scratch_sync_net_t *net) {
     assert(net != NULL);
     assert(net->listen_fd >= -1);
 
+    if (net->mdns_fallback != NULL) {
+        scratch_mdns_fallback_destroy(net->mdns_fallback);
+        net->mdns_fallback = NULL;
+    }
     if (net->avahi_poll != NULL) {
         (void)avahi_threaded_poll_stop(net->avahi_poll);
     }
@@ -3586,6 +4684,7 @@ static void stop_avahi_mdns(scratch_sync_net_t *net) {
     }
     pthread_mutex_lock(&net->lock);
     net->mdns_active = false;
+    net->mdns_fallback_active = false;
     net->mdns_peer_count = 0U;
     pthread_mutex_unlock(&net->lock);
 }
@@ -3632,62 +4731,325 @@ static bool gui_sas_confirm_cb(
 static void lock_out_responder_pairing(scratch_sync_net_t *net, const char *reason) {
     assert(net != NULL);
     assert(reason != NULL);
+    const bool had_pin = net->responder_pin_ready;
     net->responder_qr_ready = false;
+    net->responder_pin_ready = false;
     net->responder_expires_mono_ms = 0U;
     net->pair_info.active = false;
     net->pair_info.awaiting_sas_confirm = false;
     net->pair_info.completed = false;
     net->pair_info.failed = true;
     sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
     (void)snprintf(net->pair_info.error_msg, sizeof(net->pair_info.error_msg), "%s", reason);
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "%s", reason);
+    if (had_pin) {
+        net->mdns_clear_pair_pending = true;
+        wake_worker_pipe(net);
+    }
+}
+
+static void enrich_paired_from_discovered_locked(
+    const scratch_sync_net_t *net,
+    scratch_peer_record_t *rec
+) {
+    assert(net != NULL);
+    assert(rec != NULL);
+    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
+        if (strcmp(net->mdns_peers[i].peer_id, rec->peer_id) == 0) {
+            if (net->mdns_peers[i].name[0] != '\0'
+                && (rec->name[0] == '\0' || strcmp(rec->name, "New Paired Device") == 0)) {
+                (void)snprintf(rec->name, sizeof(rec->name), "%s", net->mdns_peers[i].name);
+            }
+            if (rec->endpoint_count == 0U && net->mdns_peers[i].endpoint[0] != '\0') {
+                (void)snprintf(rec->endpoints[0], SCRATCH_PEER_ENDPOINT_MAX, "%s", net->mdns_peers[i].endpoint);
+                rec->endpoint_count = 1U;
+            }
+            break;
+        }
+    }
+}
+
+static bool run_net_sync_exchange(
+    scratch_sync_net_t *net,
+    int fd,
+    bool is_initiator,
+    const char *target_peer_id,
+    const uint8_t *pre_msg1,
+    size_t pre_msg1_len
+);
+
+static void consume_responder_pin_after_auth(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+    pthread_mutex_lock(&net->lock);
+    net->responder_pin_ready = false;
+    net->responder_expires_mono_ms = 0U;
+    net->responder_pair_failures = 0U;
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Exchanging ML-KEM-1024 keys...");
+    pthread_mutex_unlock(&net->lock);
+    update_mdns_pair_flag(net, false);
+    post_event_cb(net);
+}
+
+static bool run_pake_pair_session(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *snap,
+    pair_worker_arg_t *pa,
+    int fd,
+    const char *used_ep,
+    scratch_peer_record_t *out_peer
+) {
+    assert(net != NULL && snap != NULL);
+    assert(pa != NULL && out_peer != NULL);
+
+    uint8_t msg_local[SCRATCHSYNC_PAKE_MSG_LEN];
+    uint8_t msg_peer[SCRATCHSYNC_PAKE_MSG_LEN];
+    size_t peer_len = 0U;
+    uint8_t pake_psk[SCRATCHSYNC_KEY_LEN];
+    uint8_t prologue[SCRATCHSYNC_PAKE_PROLOGUE_LEN];
+
+    ScratchPakeHandle *ph = NULL;
+    bool pake_ok = false;
+    if (pa->is_initiator) {
+        ph = scratchpake_new_initiator(pa->pake_pin, msg_local, sizeof(msg_local));
+        pake_ok = (ph != NULL)
+            && write_outer_frame(fd, msg_local, sizeof(msg_local), true)
+            && read_outer_frame(fd, msg_peer, sizeof(msg_peer), &peer_len, true)
+            && (peer_len == SCRATCHSYNC_PAKE_MSG_LEN)
+            && (scratchpake_finish_initiator(ph, msg_peer, peer_len, pake_psk, prologue, sizeof(prologue)) == SCRATCHSYNC_OK);
+    } else {
+        ph = scratchpake_new_responder(pa->pake_pin, pa->first_msg1, pa->first_msg1_len, msg_local, sizeof(msg_local));
+        pake_ok = (ph != NULL)
+            && write_outer_frame(fd, msg_local, sizeof(msg_local), true)
+            && (scratchpake_finish_responder(ph, pake_psk, prologue, sizeof(prologue)) == SCRATCHSYNC_OK);
+    }
+    scratchpake_free(ph);
+    sync_secure_zero(pa->pake_pin, sizeof(pa->pake_pin));
+    if (!pake_ok) {
+        sync_secure_zero(pake_psk, sizeof(pake_psk));
+        sync_secure_zero(prologue, sizeof(prologue));
+        return false;
+    }
+
+    ScratchPairHandle *h = pa->is_initiator
+        ? scratchpair_new_pake_initiator(snap->identity.priv_key, pake_psk, prologue, sizeof(prologue))
+        : scratchpair_new_pake_responder(snap->identity.priv_key, pake_psk, prologue, sizeof(prologue));
+    sync_secure_zero(pake_psk, sizeof(pake_psk));
+    sync_secure_zero(prologue, sizeof(prologue));
+    if (h == NULL) {
+        return false;
+    }
+
+    bool ok = run_pair_xxpsk3(h, fd, pa->is_initiator, NULL, 0U);
+    if (ok && !pa->is_initiator) {
+        consume_responder_pin_after_auth(net);
+    }
+    const char *rname = (pa->remote_name[0] != '\0') ? pa->remote_name : "New Paired Device";
+    ok = ok && run_pair_nonces_and_pq(h, fd, pa->is_initiator)
+        && finalize_confirmed_pair(h, fd, snap, false, rname, used_ep, pa->ble_hint, out_peer);
+    scratchpair_free(h);
+    return ok;
+}
+
+static void consume_responder_qr_after_auth(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+    pthread_mutex_lock(&net->lock);
+    net->responder_qr_ready = false;
+    net->responder_expires_mono_ms = 0U;
+    sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Exchanging ML-KEM-1024 keys...");
+    pthread_mutex_unlock(&net->lock);
+    post_event_cb(net);
+}
+
+static bool run_qr_responder_auto_pair(
+    scratch_sync_net_t *net,
+    scratch_peer_store_t *snap,
+    pair_worker_arg_t *pa,
+    int fd,
+    scratch_peer_record_t *out_peer
+) {
+    assert(net != NULL && snap != NULL);
+    assert(pa != NULL && out_peer != NULL);
+
+    ScratchPairHandle *h = scratchpair_new_responder(
+        snap->identity.priv_key, snap->identity.pub_key, pa->qr_psk
+    );
+    if (h == NULL) {
+        return false;
+    }
+    bool ok = run_pair_xxpsk3(
+        h, fd, false, (pa->first_msg1_len > 0U) ? pa->first_msg1 : NULL, pa->first_msg1_len
+    );
+    if (ok) {
+        consume_responder_qr_after_auth(net);
+        ok = run_pair_nonces_and_pq(h, fd, false);
+    }
+    uint8_t *sas_raw = NULL;
+    size_t sas_len = 0U;
+    if (ok && scratchpair_sas_words(h, &sas_raw, &sas_len) == SCRATCHSYNC_OK
+        && sas_raw != NULL && sas_len < 128U) {
+        pthread_mutex_lock(&net->lock);
+        net->pair_info.awaiting_sas_confirm = true;
+        memcpy(net->pair_info.sas_words, sas_raw, sas_len);
+        net->pair_info.sas_words[sas_len] = '\0';
+        (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Confirming pairing...");
+        pthread_mutex_unlock(&net->lock);
+        post_event_cb(net);
+        ok = finalize_confirmed_pair(
+            h, fd, snap, false, "New Paired Device", NULL, NULL, out_peer
+        );
+    } else {
+        ok = false;
+    }
+    scratchsync_free_bytes(sas_raw, sas_len);
+    scratchpair_free(h);
+    return ok;
+}
+
+static void trigger_post_pair_first_sync(
+    scratch_sync_net_t *net,
+    const scratch_peer_record_t *paired,
+    const char *used_ep
+) {
+    assert(net != NULL);
+    assert(paired != NULL);
+
+    if (used_ep == NULL || used_ep[0] == '\0' || sync_net_is_stopping(net)) {
+        return;
+    }
+    const int sfd = dial_endpoint_tcp_ex(used_ep, net);
+    if (sfd < 0) {
+        return;
+    }
+    const bool synced = run_net_sync_exchange(net, sfd, true, paired->peer_id, NULL, 0U);
+    (void)close(sfd);
+    if (synced) {
+        pthread_mutex_lock(&net->lock);
+        const scratch_peer_record_t *cur = scratch_peer_store_find_by_id(&net->store, paired->peer_id);
+        if (cur != NULL && cur->name[0] != '\0') {
+            (void)snprintf(net->last_paired_peer_name, sizeof(net->last_paired_peer_name), "%s", cur->name);
+        }
+        (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Paired & synced!");
+        pthread_mutex_unlock(&net->lock);
+        post_event_cb(net);
+    }
+}
+
+static bool record_pair_success_locked(
+    scratch_sync_net_t *net,
+    bool is_responder,
+    const char *used_ep,
+    scratch_peer_record_t *to_save,
+    bool *out_clear_mdns_pair
+) {
+    assert(net != NULL && to_save != NULL);
+    assert(out_clear_mdns_pair != NULL);
+
+    enrich_paired_from_discovered_locked(net, to_save);
+    const bool saved = (scratch_peer_store_upsert_peer(&net->store, to_save) == SCRATCH_PEER_OK);
+    *out_clear_mdns_pair = net->responder_pin_ready;
+    net->responder_qr_ready = false;
+    net->responder_pin_ready = false;
+    net->responder_expires_mono_ms = 0U;
+    net->responder_pair_failures = 0U;
+    sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
+    net->pair_info.active = false;
+    net->pair_info.completed = saved;
+    net->pair_info.failed = !saved;
+    if (saved) {
+        net->pairing_succeeded = true;
+        (void)snprintf(net->pair_info.remote_peer_id, sizeof(net->pair_info.remote_peer_id), "%s", to_save->peer_id);
+        (void)snprintf(net->last_paired_peer_id, sizeof(net->last_paired_peer_id), "%s", to_save->peer_id);
+        (void)snprintf(net->last_paired_peer_name, sizeof(net->last_paired_peer_name), "%s", to_save->name);
+        (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Syncing *scratch*...");
+        if (!is_responder && used_ep != NULL && used_ep[0] != '\0') {
+            return true;
+        }
+        net->sync_requested = true;
+        wake_worker_pipe(net);
+    } else {
+        (void)snprintf(net->pair_info.error_msg, sizeof(net->pair_info.error_msg), "Failed to save paired peer.");
+        (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Failed to save paired peer.");
+    }
+    return false;
+}
+
+static bool record_pair_failure_locked(
+    scratch_sync_net_t *net,
+    bool is_responder,
+    bool is_pake
+) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+
+    if (is_responder) {
+        net->responder_pair_failures++;
+        const bool expired = (now_mono_ms() >= net->responder_expires_mono_ms);
+        const bool active_resp = is_pake ? net->responder_pin_ready : net->responder_qr_ready;
+        if (net->pair_decision == -1 || net->stop_requested || !active_resp || expired) {
+            lock_out_responder_pairing(net, "Pairing cancelled or expired.");
+            return true;
+        }
+        if (net->responder_pair_failures >= SYNC_MAX_PAIR_FAILURES) {
+            lock_out_responder_pairing(net, "Pairing locked out after 3 failed attempts.");
+            return true;
+        }
+        (void)snprintf(
+            net->pairing_stage, sizeof(net->pairing_stage), "Wrong PIN (attempt %u of %u)",
+            (unsigned int)net->responder_pair_failures, (unsigned int)SYNC_MAX_PAIR_FAILURES
+        );
+        return false;
+    }
+    net->pair_info.active = false;
+    net->pair_info.completed = false;
+    net->pair_info.failed = true;
+    if (net->pair_info.error_msg[0] == '\0') {
+        (void)snprintf(net->pair_info.error_msg, sizeof(net->pair_info.error_msg), "Pairing did not complete.");
+    }
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "%.63s", net->pair_info.error_msg);
+    return false;
 }
 
 static void record_pair_worker_outcome(
     scratch_sync_net_t *net,
     bool ok,
     bool is_responder,
-    const scratch_peer_record_t *paired
+    bool is_pake,
+    const scratch_peer_record_t *paired,
+    const char *used_ep
 ) {
     assert(net != NULL);
     assert(paired != NULL);
 
+    bool clear_mdns_pair = false;
+    bool run_first_sync = false;
+    scratch_peer_record_t to_save = *paired;
+
     pthread_mutex_lock(&net->lock);
     net->pair_info.awaiting_sas_confirm = false;
     if (ok) {
-        const bool saved = (scratch_peer_store_upsert_peer(&net->store, paired) == SCRATCH_PEER_OK);
-        net->responder_qr_ready = false;
-        net->responder_expires_mono_ms = 0U;
-        net->responder_pair_failures = 0U;
-        sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
-        net->pair_info.active = false;
-        net->pair_info.completed = saved;
-        net->pair_info.failed = !saved;
-        if (saved) {
-            (void)snprintf(net->pair_info.remote_peer_id, sizeof(net->pair_info.remote_peer_id), "%s", paired->peer_id);
-            net->sync_requested = true;
-            wake_worker_pipe(net);
-        } else {
-            (void)snprintf(net->pair_info.error_msg, sizeof(net->pair_info.error_msg), "Failed to save paired peer.");
-        }
-    } else if (is_responder) {
-        net->responder_pair_failures++;
-        const bool expired = (now_mono_ms() >= net->responder_expires_mono_ms);
-        if (net->pair_decision == -1 || net->stop_requested || !net->responder_qr_ready || expired) {
-            lock_out_responder_pairing(net, "Pairing cancelled or expired.");
-        } else if (net->responder_pair_failures >= SYNC_MAX_PAIR_FAILURES) {
-            lock_out_responder_pairing(net, "Pairing locked out after 3 failed attempts.");
-        }
+        run_first_sync = record_pair_success_locked(
+            net, is_responder, used_ep, &to_save, &clear_mdns_pair
+        );
     } else {
-        net->pair_info.active = false;
-        net->pair_info.completed = false;
-        net->pair_info.failed = true;
-        if (net->pair_info.error_msg[0] == '\0') {
-            (void)snprintf(net->pair_info.error_msg, sizeof(net->pair_info.error_msg), "Pairing did not complete.");
-        }
+        clear_mdns_pair = record_pair_failure_locked(net, is_responder, is_pake);
     }
     net->pair_thread_finished = true;
     pthread_mutex_unlock(&net->lock);
+
+    if (clear_mdns_pair) {
+        update_mdns_pair_flag(net, false);
+    }
     post_event_cb(net);
+    if (run_first_sync) {
+        trigger_post_pair_first_sync(net, &to_save, used_ep);
+    }
+    sync_secure_zero(&to_save, sizeof(to_save));
 }
 
 static void *pair_worker_main(void *arg) {
@@ -3700,7 +5062,10 @@ static void *pair_worker_main(void *arg) {
     const char *used_ep = NULL;
     if (pa->is_initiator && fd < 0) {
         for (size_t i = 0U; i < pa->endpoint_count && i < SCRATCH_PEER_MAX_ENDPOINTS; ++i) {
-            fd = dial_endpoint_tcp(pa->endpoints[i]);
+            if (sync_net_is_stopping(net)) {
+                break;
+            }
+            fd = dial_endpoint_tcp_ex(pa->endpoints[i], net);
             if (fd >= 0) {
                 used_ep = pa->endpoints[i];
                 break;
@@ -3714,19 +5079,29 @@ static void *pair_worker_main(void *arg) {
     if (fd >= 0) {
         scratch_peer_store_t snap;
         pthread_mutex_lock(&net->lock);
+        net->pair_fd = fd;
         snap = net->store;
         pthread_mutex_unlock(&net->lock);
 
-        ok = pair_fd_internal(
-            &snap, false, fd, pa->is_initiator,
-            (pa->first_msg1_len > 0U) ? pa->first_msg1 : NULL, pa->first_msg1_len,
-            pa->expected_remote_pub, pa->qr_psk, pa->remote_name,
-            used_ep, pa->ble_hint, gui_sas_confirm_cb, net, &paired
-        );
+        if (pa->is_pake) {
+            ok = run_pake_pair_session(net, &snap, pa, fd, used_ep, &paired);
+        } else if (!pa->is_initiator) {
+            ok = run_qr_responder_auto_pair(net, &snap, pa, fd, &paired);
+        } else {
+            ok = pair_fd_internal(
+                &snap, false, fd, true,
+                (pa->first_msg1_len > 0U) ? pa->first_msg1 : NULL, pa->first_msg1_len,
+                pa->expected_remote_pub, pa->qr_psk, pa->remote_name,
+                used_ep, pa->ble_hint, gui_sas_confirm_cb, net, &paired
+            );
+        }
         scratch_peer_store_zeroize(&snap);
+        pthread_mutex_lock(&net->lock);
+        net->pair_fd = -1;
+        pthread_mutex_unlock(&net->lock);
         (void)close(fd);
     }
-    record_pair_worker_outcome(net, ok, !pa->is_initiator, &paired);
+    record_pair_worker_outcome(net, ok, !pa->is_initiator, pa->is_pake, &paired, used_ep);
     sync_secure_zero(&paired, sizeof(paired));
     sync_secure_zero(pa, sizeof(*pa));
     free(pa);
@@ -3742,6 +5117,9 @@ static void join_pair_thread_if_started(scratch_sync_net_t *net) {
     if (started) {
         net->pair_info.active = false;
         net->pair_decision = -1;
+        if (net->pair_fd >= 0) {
+            (void)shutdown(net->pair_fd, SHUT_RDWR);
+        }
         (void)pthread_cond_broadcast(&net->pair_cond);
     }
     pthread_mutex_unlock(&net->lock);
@@ -3751,6 +5129,7 @@ static void join_pair_thread_if_started(scratch_sync_net_t *net) {
         pthread_mutex_lock(&net->lock);
         net->pair_thread_started = false;
         net->pair_thread_finished = false;
+        net->pair_fd = -1;
         pthread_mutex_unlock(&net->lock);
     }
 }
@@ -3795,11 +5174,22 @@ static void commit_net_sync_result(scratch_sync_net_t *net, const sync_session_r
         merge_vv_json_max(net->store.local_vv_json, res->merged_vv, combined_vv, sizeof(combined_vv));
         (void)snprintf(net->store.local_vv_json, sizeof(net->store.local_vv_json), "%s", combined_vv);
     }
+    if (res->has_merged_hlc) {
+        (void)scratch_peer_store_absorb_hlc_mem(&net->store, res->merged_hlc);
+    }
+    if (res->has_post_merge_sha) {
+        memcpy(net->store.last_known_disk_sha, res->post_merge_sha, sizeof(net->store.last_known_disk_sha));
+        net->store.last_known_vv_counter = scratch_peer_store_local_vv_counter(&net->store);
+    }
     scratch_peer_record_t *peer = scratch_peer_store_find_by_id(&net->store, res->remote_id);
     if (peer != NULL) {
         peer->last_seen_unix = now_unix_secs();
         if (res->remote_name[0] != '\0' && strcmp(peer->name, "New Paired Device") == 0) {
             (void)snprintf(peer->name, sizeof(peer->name), "%s", res->remote_name);
+        }
+        if (strcmp(net->last_paired_peer_id, res->remote_id) == 0) {
+            (void)snprintf(net->last_paired_peer_name, sizeof(net->last_paired_peer_name), "%s", peer->name);
+            (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Paired & synced!");
         }
     }
     (void)scratch_peer_store_save(&net->store);
@@ -3850,9 +5240,10 @@ static bool run_net_sync_exchange(
     return ok;
 }
 
-static void spawn_inbound_pair_worker(
+static bool spawn_inbound_pair_worker(
     scratch_sync_net_t *net,
     int fd,
+    bool is_pake,
     const uint8_t *first,
     size_t flen
 ) {
@@ -3869,10 +5260,12 @@ static void spawn_inbound_pair_worker(
         pthread_mutex_lock(&net->lock);
     }
     const uint64_t now_ms = now_mono_ms();
-    if (net->responder_qr_ready && now_ms >= net->responder_expires_mono_ms) {
+    if ((net->responder_qr_ready || net->responder_pin_ready)
+        && now_ms >= net->responder_expires_mono_ms) {
         lock_out_responder_pairing(net, "Pairing code expired.");
     }
-    const bool ready = net->responder_qr_ready
+    const bool mode_ready = is_pake ? net->responder_pin_ready : net->responder_qr_ready;
+    const bool ready = mode_ready
         && !net->pair_thread_started
         && net->responder_pair_failures < SYNC_MAX_PAIR_FAILURES
         && (now_ms < net->responder_expires_mono_ms);
@@ -3880,40 +5273,66 @@ static void spawn_inbound_pair_worker(
     if (pa != NULL) {
         pa->net = net;
         pa->is_initiator = false;
+        pa->is_pake = is_pake;
         pa->fd = fd;
         memcpy(pa->first_msg1, first, flen);
         pa->first_msg1_len = flen;
-        memcpy(pa->qr_psk, net->responder_qr_psk, SCRATCHSYNC_KEY_LEN);
+        if (is_pake) {
+            memcpy(pa->pake_pin, net->responder_pin, sizeof(pa->pake_pin));
+            (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Verifying PIN & PQ keys...");
+        } else {
+            memcpy(pa->qr_psk, net->responder_qr_psk, SCRATCHSYNC_KEY_LEN);
+        }
         if (pthread_create(&net->pair_thread, NULL, pair_worker_main, pa) == 0) {
             net->pair_thread_started = true;
             net->pair_thread_finished = false;
+            net->pair_fd = fd;
             pthread_mutex_unlock(&net->lock);
-            return;
+            return true;
         }
         sync_secure_zero(pa, sizeof(*pa));
         free(pa);
     }
     pthread_mutex_unlock(&net->lock);
-    (void)close(fd);
+    return false;
 }
 
-static void handle_inbound_stream(scratch_sync_net_t *net, int fd) {
+static void handle_inbound_stream(scratch_sync_net_t *net, int fd, size_t slot_idx) {
     assert(net != NULL);
     assert(fd >= 0);
 
     uint8_t first[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
     size_t flen = 0U;
     if (!read_outer_frame(fd, first, sizeof(first), &flen, true)) {
+        pthread_mutex_lock(&net->lock);
+        if (slot_idx < SYNC_MAX_INBOUND_CONNS) {
+            net->inbound_fds[slot_idx] = -1;
+        }
+        pthread_mutex_unlock(&net->lock);
         (void)close(fd);
         return;
     }
-    if (flen == SCRATCHSYNC_XXPSK3_MSG1_LEN) {
-        spawn_inbound_pair_worker(net, fd, first, flen);
+    const bool is_pake = (flen == SCRATCHSYNC_PAKE_MSG_LEN && first[0] == SCRATCHSYNC_PAKE_FRAME_TAG);
+    if (is_pake || flen == SCRATCHSYNC_XXPSK3_MSG1_LEN) {
+        pthread_mutex_lock(&net->lock);
+        if (slot_idx < SYNC_MAX_INBOUND_CONNS) {
+            net->inbound_fds[slot_idx] = -1;
+        }
+        pthread_mutex_unlock(&net->lock);
+        if (spawn_inbound_pair_worker(net, fd, is_pake, first, flen)) {
+            return;
+        }
+        (void)close(fd);
         return;
     }
     if (flen == SCRATCHSYNC_IKPSK2_MSG1_LEN) {
         (void)run_net_sync_exchange(net, fd, false, NULL, first, flen);
     }
+    pthread_mutex_lock(&net->lock);
+    if (slot_idx < SYNC_MAX_INBOUND_CONNS) {
+        net->inbound_fds[slot_idx] = -1;
+    }
+    pthread_mutex_unlock(&net->lock);
     (void)close(fd);
 }
 
@@ -3922,13 +5341,17 @@ static void *inbound_conn_thread_main(void *arg) {
     inbound_conn_arg_t *ia = (inbound_conn_arg_t *)arg;
     scratch_sync_net_t *net = ia->net;
     const int fd = ia->fd;
+    const size_t slot_idx = ia->slot_idx;
     free(ia);
     assert(net != NULL);
     assert(fd >= 0);
 
-    handle_inbound_stream(net, fd);
+    handle_inbound_stream(net, fd, slot_idx);
 
     pthread_mutex_lock(&net->lock);
+    if (slot_idx < SYNC_MAX_INBOUND_CONNS) {
+        net->inbound_fds[slot_idx] = -1;
+    }
     if (net->active_inbound_conns > 0U) {
         net->active_inbound_conns--;
     }
@@ -3942,12 +5365,17 @@ static void spawn_inbound_conn_thread(scratch_sync_net_t *net, int fd) {
     assert(fd >= 0);
 
     pthread_mutex_lock(&net->lock);
-    if (net->stop_requested || net->active_inbound_conns >= SYNC_MAX_INBOUND_CONNS) {
-        pthread_mutex_unlock(&net->lock);
-        (void)close(fd);
-        return;
+    size_t slot_idx = SYNC_MAX_INBOUND_CONNS;
+    if (!net->stop_requested && net->active_inbound_conns < SYNC_MAX_INBOUND_CONNS) {
+        for (size_t s = 0U; s < SYNC_MAX_INBOUND_CONNS; ++s) {
+            if (net->inbound_fds[s] < 0) {
+                slot_idx = s;
+                break;
+            }
+        }
     }
-    inbound_conn_arg_t *ia = (inbound_conn_arg_t *)calloc(1U, sizeof(inbound_conn_arg_t));
+    inbound_conn_arg_t *ia = (slot_idx < SYNC_MAX_INBOUND_CONNS)
+        ? (inbound_conn_arg_t *)calloc(1U, sizeof(inbound_conn_arg_t)) : NULL;
     if (ia == NULL) {
         pthread_mutex_unlock(&net->lock);
         (void)close(fd);
@@ -3955,6 +5383,8 @@ static void spawn_inbound_conn_thread(scratch_sync_net_t *net, int fd) {
     }
     ia->net = net;
     ia->fd = fd;
+    ia->slot_idx = slot_idx;
+    net->inbound_fds[slot_idx] = fd;
     net->active_inbound_conns++;
     pthread_mutex_unlock(&net->lock);
 
@@ -3970,45 +5400,131 @@ static void spawn_inbound_conn_thread(scratch_sync_net_t *net, int fd) {
     }
     if (!spawned) {
         free(ia);
-        (void)close(fd);
         pthread_mutex_lock(&net->lock);
+        net->inbound_fds[slot_idx] = -1;
         if (net->active_inbound_conns > 0U) {
             net->active_inbound_conns--;
         }
         (void)pthread_cond_broadcast(&net->inbound_cond);
         pthread_mutex_unlock(&net->lock);
+        (void)close(fd);
+    }
+}
+
+static bool ble_hint_matches_device(
+    const char *ble_hint,
+    const char *remote_addr,
+    uint16_t remote_psm
+) {
+    _Static_assert(SCRATCH_PEER_BLE_HINT_MAX == 64U, "ble hint max");
+    if (ble_hint == NULL || ble_hint[0] == '\0') {
+        return false;
+    }
+    assert(ble_hint != NULL);
+    if (remote_addr != NULL && remote_addr[0] != '\0' && strstr(ble_hint, remote_addr) != NULL) {
+        return true;
+    }
+    if (remote_psm > 0U) {
+        char psm_tag[24];
+        const int n = snprintf(psm_tag, sizeof(psm_tag), "psm=%u", (unsigned int)remote_psm);
+        if (n > 0 && (size_t)n < sizeof(psm_tag) && strstr(ble_hint, psm_tag) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t build_ble_candidate_order(
+    scratch_sync_net_t *net,
+    const char *remote_addr,
+    uint16_t remote_psm,
+    char out_ids[SCRATCHSYNC_MAX_PEERS][SCRATCHSYNC_PEER_ID_HEX_BUF_LEN]
+) {
+    assert(net != NULL);
+    assert(out_ids != NULL);
+
+    scratch_peer_record_t peers[SCRATCHSYNC_MAX_PEERS];
+    const size_t count = scratch_sync_net_list_peers(net, peers, SCRATCHSYNC_MAX_PEERS);
+    size_t out_n = 0U;
+    for (size_t pass = 0U; pass < 2U; ++pass) {
+        for (size_t i = 0U; i < count && out_n < SCRATCHSYNC_MAX_PEERS; ++i) {
+            const bool matched = ble_hint_matches_device(peers[i].ble_hint, remote_addr, remote_psm);
+            if ((pass == 0U && matched) || (pass == 1U && !matched)) {
+                (void)snprintf(
+                    out_ids[out_n++], SCRATCHSYNC_PEER_ID_HEX_BUF_LEN, "%.32s", peers[i].peer_id
+                );
+            }
+        }
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        sync_secure_zero(peers[i].session_psk, sizeof(peers[i].session_psk));
+    }
+    return out_n;
+}
+
+static void on_ble_stream_connected_ex(
+    int stream_fd,
+    bool is_initiator,
+    const char *remote_addr,
+    const char *remote_addr_type,
+    uint16_t remote_psm,
+    void *user_data
+) {
+    assert(stream_fd >= 0);
+    assert(user_data != NULL);
+
+    scratch_sync_net_t *net = (scratch_sync_net_t *)user_data;
+    if (!is_initiator) {
+        spawn_inbound_conn_thread(net, stream_fd);
+        return;
+    }
+
+    char candidates[SCRATCHSYNC_MAX_PEERS][SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    const size_t cand_count = build_ble_candidate_order(net, remote_addr, remote_psm, candidates);
+    int cur_fd = stream_fd;
+    for (size_t i = 0U; i < cand_count && i < SCRATCHSYNC_MAX_PEERS; ++i) {
+        if (sync_net_is_stopping(net)) {
+            break;
+        }
+        if (cur_fd < 0) {
+            if (net->ble == NULL || remote_addr == NULL || remote_psm == 0U) {
+                break;
+            }
+            cur_fd = scratch_ble_sync_dial_device(
+                net->ble, remote_addr, remote_addr_type, remote_psm
+            );
+            if (cur_fd < 0) {
+                break;
+            }
+        }
+        const bool ok = run_net_sync_exchange(net, cur_fd, true, candidates[i], NULL, 0U);
+        (void)close(cur_fd);
+        cur_fd = -1;
+        if (ok) {
+            break;
+        }
+    }
+    if (cur_fd >= 0) {
+        (void)close(cur_fd);
     }
 }
 
 static void on_ble_stream_connected(int l2cap_fd, bool is_initiator, void *user_data) {
     assert(l2cap_fd >= 0);
     assert(user_data != NULL);
-
-    scratch_sync_net_t *net = (scratch_sync_net_t *)user_data;
-    if (!is_initiator) {
-        spawn_inbound_conn_thread(net, l2cap_fd);
-        return;
-    }
-    char target_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN] = { 0 };
-    pthread_mutex_lock(&net->lock);
-    if (net->store.peer_count > 0U) {
-        (void)snprintf(target_id, sizeof(target_id), "%s", net->store.peers[0].peer_id);
-    }
-    pthread_mutex_unlock(&net->lock);
-
-    if (target_id[0] != '\0') {
-        (void)run_net_sync_exchange(net, l2cap_fd, true, target_id, NULL, 0U);
-    }
-    (void)close(l2cap_fd);
+    on_ble_stream_connected_ex(l2cap_fd, is_initiator, NULL, NULL, 0U, user_data);
 }
 
 static int dial_peer_best_endpoint(scratch_sync_net_t *net, const scratch_peer_record_t *peer) {
     assert(net != NULL);
     assert(peer != NULL);
 
+    if (sync_net_is_stopping(net)) {
+        return -1;
+    }
     char mdns_ep[SCRATCH_PEER_ENDPOINT_MAX] = { 0 };
     pthread_mutex_lock(&net->lock);
-    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_MDNS_PEERS; ++i) {
+    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
         if (strcmp(net->mdns_peers[i].peer_id, peer->peer_id) == 0) {
             (void)snprintf(mdns_ep, sizeof(mdns_ep), "%s", net->mdns_peers[i].endpoint);
             break;
@@ -4017,13 +5533,16 @@ static int dial_peer_best_endpoint(scratch_sync_net_t *net, const scratch_peer_r
     pthread_mutex_unlock(&net->lock);
 
     if (mdns_ep[0] != '\0') {
-        const int fd = dial_endpoint_tcp(mdns_ep);
+        const int fd = dial_endpoint_tcp_ex(mdns_ep, net);
         if (fd >= 0) {
             return fd;
         }
     }
     for (size_t i = 0U; i < peer->endpoint_count && i < SCRATCH_PEER_MAX_ENDPOINTS; ++i) {
-        const int fd = dial_endpoint_tcp(peer->endpoints[i]);
+        if (sync_net_is_stopping(net)) {
+            return -1;
+        }
+        const int fd = dial_endpoint_tcp_ex(peer->endpoints[i], net);
         if (fd >= 0) {
             return fd;
         }
@@ -4031,10 +5550,34 @@ static int dial_peer_best_endpoint(scratch_sync_net_t *net, const scratch_peer_r
     return -1;
 }
 
+static void poll_accept_nonblock_once(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
+
+    pthread_mutex_lock(&net->lock);
+    const int lfd = net->listen_fd;
+    const bool stopping = net->stop_requested;
+    pthread_mutex_unlock(&net->lock);
+    if (stopping || lfd < 0) {
+        return;
+    }
+    struct pollfd pfd = { lfd, POLLIN, 0 };
+    if (poll(&pfd, 1U, 0) > 0 && ((unsigned int)pfd.revents & (unsigned int)POLLIN) != 0U) {
+        const int cfd = accept(lfd, NULL, NULL);
+        if (cfd >= 0) {
+            (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+            spawn_inbound_conn_thread(net, cfd);
+        }
+    }
+}
+
 static void run_outbound_sync_sweep(scratch_sync_net_t *net) {
     assert(net != NULL);
     assert(net->listen_fd >= -1);
 
+    if (sync_net_is_stopping(net)) {
+        return;
+    }
     scratch_peer_record_t peers[SCRATCHSYNC_MAX_PEERS];
     const size_t count = scratch_sync_net_list_peers(net, peers, SCRATCHSYNC_MAX_PEERS);
     if (count == 0U) {
@@ -4048,6 +5591,10 @@ static void run_outbound_sync_sweep(scratch_sync_net_t *net) {
 
     bool any_ok = false;
     for (size_t i = 0U; i < count && i < SCRATCHSYNC_MAX_PEERS; ++i) {
+        if (sync_net_is_stopping(net)) {
+            break;
+        }
+        poll_accept_nonblock_once(net);
         const int fd = dial_peer_best_endpoint(net, &peers[i]);
         if (fd < 0) {
             continue;
@@ -4061,7 +5608,7 @@ static void run_outbound_sync_sweep(scratch_sync_net_t *net) {
     for (size_t i = 0U; i < count; ++i) {
         sync_secure_zero(peers[i].session_psk, sizeof(peers[i].session_psk));
     }
-    if (!any_ok) {
+    if (!any_ok && !sync_net_is_stopping(net)) {
         pthread_mutex_lock(&net->lock);
         if (net->state == SCRATCH_SYNC_STATE_SYNCING) {
             net->state = SCRATCH_SYNC_STATE_LISTENING;
@@ -4082,16 +5629,54 @@ static void drain_wake_pipe(int fd) {
     }
 }
 
+static int min_poll_timeout_ms(int cur_ms, uint64_t rem_ms) {
+    _Static_assert(SYNC_WORKER_POLL_MS > 0, "poll ms positive");
+    const int clamped = (rem_ms > (uint64_t)INT_MAX)
+        ? INT_MAX
+        : ((rem_ms == 0U) ? 1 : (int)rem_ms);
+    if (cur_ms < 0 || clamped < cur_ms) {
+        return clamped;
+    }
+    return cur_ms;
+}
+
+static void flush_dirty_vv_unlocked(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->paths.data_home[0] == '/');
+
+    scratch_peer_store_t snap;
+    bool need_flush = false;
+    pthread_mutex_lock(&net->lock);
+    if (net->vv_dirty) {
+        memset(&snap, 0, sizeof(snap));
+        snap.paths = net->store.paths;
+        (void)snprintf(snap.vv_file, sizeof(snap.vv_file), "%s", net->store.vv_file);
+        (void)snprintf(snap.state_file, sizeof(snap.state_file), "%s", net->store.state_file);
+        (void)snprintf(snap.local_vv_json, sizeof(snap.local_vv_json), "%s", net->store.local_vv_json);
+        (void)snprintf(snap.local_hlc, sizeof(snap.local_hlc), "%s", net->store.local_hlc);
+        (void)snprintf(snap.last_known_disk_sha, sizeof(snap.last_known_disk_sha), "%s", net->store.last_known_disk_sha);
+        snap.last_known_vv_counter = net->store.last_known_vv_counter;
+        net->vv_dirty = false;
+        need_flush = true;
+    }
+    pthread_mutex_unlock(&net->lock);
+    if (need_flush) {
+        (void)scratch_peer_store_save_vv(&snap);
+    }
+}
+
 static bool poll_worker_tick_flags(
     scratch_sync_net_t *net,
     int *out_lfd,
     int *out_wfd,
-    bool *out_do_sweep
+    bool *out_do_sweep,
+    bool *out_do_ble_scan,
+    bool *out_clear_mdns_pair,
+    int *out_poll_ms
 ) {
     assert(net != NULL);
-    assert(out_lfd != NULL);
-    assert(out_wfd != NULL);
-    assert(out_do_sweep != NULL);
+    assert(out_lfd != NULL && out_wfd != NULL);
+    assert(out_do_sweep != NULL && out_do_ble_scan != NULL && out_poll_ms != NULL);
 
     pthread_mutex_lock(&net->lock);
     const bool stopping = net->stop_requested;
@@ -4099,26 +5684,51 @@ static bool poll_worker_tick_flags(
     *out_wfd = net->wake_pipe[0];
     bool do_sweep = net->sync_requested;
     net->sync_requested = false;
+    *out_do_ble_scan = net->ble_scan_requested;
+    net->ble_scan_requested = false;
+    *out_clear_mdns_pair = net->mdns_clear_pair_pending;
+    net->mdns_clear_pair_pending = false;
 
+    int timeout_ms = -1;
     const uint64_t now_ms = now_mono_ms();
-    if (net->next_debounce_ms > 0U && now_ms >= net->next_debounce_ms) {
-        net->next_debounce_ms = 0U;
-        do_sweep = true;
+    if (net->next_debounce_ms > 0U) {
+        if (now_ms >= net->next_debounce_ms) {
+            net->next_debounce_ms = 0U;
+            do_sweep = true;
+        } else {
+            timeout_ms = min_poll_timeout_ms(timeout_ms, net->next_debounce_ms - now_ms);
+        }
     }
     const uint64_t now_s = now_unix_secs();
-    if (net->cfg.sync_auto_sync_secs > 0
-        && (now_s - net->last_auto_sync_unix) >= (uint64_t)net->cfg.sync_auto_sync_secs) {
-        net->last_auto_sync_unix = now_s;
-        do_sweep = true;
+    if (net->cfg.sync_auto_sync_secs > 0 && net->store.peer_count > 0U) {
+        const uint64_t interval_s = (uint64_t)net->cfg.sync_auto_sync_secs;
+        const uint64_t elapsed_s = (now_s >= net->last_auto_sync_unix)
+            ? (now_s - net->last_auto_sync_unix) : interval_s;
+        if (elapsed_s >= interval_s) {
+            net->last_auto_sync_unix = now_s;
+            do_sweep = true;
+        } else {
+            timeout_ms = min_poll_timeout_ms(timeout_ms, (interval_s - elapsed_s) * 1000U);
+        }
     }
-    if (net->responder_qr_ready && now_ms >= net->responder_expires_mono_ms) {
-        net->responder_qr_ready = false;
-        net->responder_expires_mono_ms = 0U;
-        net->pair_info.active = false;
-        sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    if (net->responder_qr_ready || net->responder_pin_ready) {
+        if (now_ms >= net->responder_expires_mono_ms) {
+            if (net->responder_pin_ready) {
+                *out_clear_mdns_pair = true;
+            }
+            net->responder_qr_ready = false;
+            net->responder_pin_ready = false;
+            net->responder_expires_mono_ms = 0U;
+            net->pair_info.active = false;
+            sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+            sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
+        } else {
+            timeout_ms = min_poll_timeout_ms(timeout_ms, net->responder_expires_mono_ms - now_ms);
+        }
     }
     pthread_mutex_unlock(&net->lock);
     *out_do_sweep = do_sweep;
+    *out_poll_ms = timeout_ms;
     return !stopping && (*out_lfd >= 0) && (*out_wfd >= 0);
 }
 
@@ -4128,17 +5738,31 @@ static void *sync_worker_main(void *arg) {
     assert(net->listen_fd >= 0);
 
     for (uint64_t iter = 0U; iter < UINT64_MAX; ++iter) {
+        flush_dirty_vv_unlocked(net);
         int lfd = -1;
         int wfd = -1;
         bool do_sweep = false;
-        if (!poll_worker_tick_flags(net, &lfd, &wfd, &do_sweep)) {
+        bool do_ble_scan = false;
+        bool clear_mdns_pair = false;
+        int poll_ms = -1;
+        if (!poll_worker_tick_flags(
+                net, &lfd, &wfd, &do_sweep, &do_ble_scan, &clear_mdns_pair, &poll_ms)) {
             break;
+        }
+        if (clear_mdns_pair) {
+            update_mdns_pair_flag(net, false);
         }
         if (do_sweep) {
             run_outbound_sync_sweep(net);
         }
+        if (do_ble_scan && !sync_net_is_stopping(net) && net->ble != NULL && net->ble_active) {
+            scratch_ble_sync_trigger_scan(net->ble);
+        }
+        if (sync_net_is_stopping(net)) {
+            break;
+        }
         struct pollfd pfds[2] = { { lfd, POLLIN, 0 }, { wfd, POLLIN, 0 } };
-        const int rc = poll(pfds, 2U, SYNC_WORKER_POLL_MS);
+        const int rc = poll(pfds, 2U, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -4151,6 +5775,7 @@ static void *sync_worker_main(void *arg) {
         if (rc > 0 && ((unsigned int)pfds[0].revents & (unsigned int)POLLIN) != 0U) {
             const int cfd = accept(lfd, NULL, NULL);
             if (cfd >= 0) {
+                (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
                 spawn_inbound_conn_thread(net, cfd);
             }
         }
@@ -4174,6 +5799,35 @@ static bool init_monotonic_cond(pthread_cond_t *cond) {
     return ok;
 }
 
+static void init_sync_net_defaults(
+    scratch_sync_net_t *net,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg,
+    scratch_sync_merged_cb merged_cb,
+    scratch_sync_event_cb event_cb,
+    void *user_data
+) {
+    assert(net != NULL);
+    assert(paths != NULL && cfg != NULL);
+
+    net->paths = *paths;
+    net->cfg = *cfg;
+    net->merged_cb = merged_cb;
+    net->event_cb = event_cb;
+    net->user_data = user_data;
+    net->listen_fd = -1;
+    net->wake_pipe[0] = -1;
+    net->wake_pipe[1] = -1;
+    net->pair_fd = -1;
+    net->state = SCRATCH_SYNC_STATE_OFFLINE;
+    for (size_t i = 0U; i < SYNC_MAX_INBOUND_CONNS; ++i) {
+        net->inbound_fds[i] = -1;
+    }
+    for (size_t i = 0U; i < SCRATCHSYNC_MAX_PEERS; ++i) {
+        net->active_syncs[i].fd = -1;
+    }
+}
+
 scratch_sync_net_t *scratch_sync_net_create(
     const scratch_xdg_paths_t *paths,
     const scratch_config_t *cfg,
@@ -4195,28 +5849,31 @@ scratch_sync_net_t *scratch_sync_net_create(
         free(net);
         return NULL;
     }
-    if (!init_monotonic_cond(&net->pair_cond) || !init_monotonic_cond(&net->inbound_cond)) {
-        (void)pthread_cond_destroy(&net->pair_cond);
+    if (pthread_mutex_init(&net->merge_lock, NULL) != 0) {
         (void)pthread_mutex_destroy(&net->lock);
         free(net);
         return NULL;
     }
-    net->paths = *paths;
-    net->cfg = *cfg;
-    net->merged_cb = merged_cb;
-    net->event_cb = event_cb;
-    net->user_data = user_data;
-    net->listen_fd = -1;
-    net->wake_pipe[0] = -1;
-    net->wake_pipe[1] = -1;
-    net->state = SCRATCH_SYNC_STATE_OFFLINE;
-    for (size_t i = 0U; i < SCRATCHSYNC_MAX_PEERS; ++i) {
-        net->active_syncs[i].fd = -1;
+    net->idle_guard = idle_guard_create();
+    if (net->idle_guard == NULL
+        || !init_monotonic_cond(&net->pair_cond)
+        || !init_monotonic_cond(&net->inbound_cond)) {
+        if (net->idle_guard != NULL) {
+            idle_guard_unref(net->idle_guard);
+        }
+        (void)pthread_cond_destroy(&net->pair_cond);
+        (void)pthread_mutex_destroy(&net->merge_lock);
+        (void)pthread_mutex_destroy(&net->lock);
+        free(net);
+        return NULL;
     }
+    init_sync_net_defaults(net, paths, cfg, merged_cb, event_cb, user_data);
 
     if (scratch_peer_store_load(paths, &net->store) != SCRATCH_PEER_OK) {
+        idle_guard_unref(net->idle_guard);
         (void)pthread_cond_destroy(&net->inbound_cond);
         (void)pthread_cond_destroy(&net->pair_cond);
+        (void)pthread_mutex_destroy(&net->merge_lock);
         (void)pthread_mutex_destroy(&net->lock);
         free(net);
         return NULL;
@@ -4247,11 +5904,59 @@ static bool bind_listener_and_wake_pipe(
         }
         return false;
     }
-    const int fl = fcntl(out_wpipe[0], F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(out_wpipe[0], F_SETFL, (int)((unsigned int)fl | (unsigned int)O_NONBLOCK));
+    for (size_t i = 0U; i < 2U; ++i) {
+        (void)fcntl(out_wpipe[i], F_SETFD, FD_CLOEXEC);
+        const int fl = fcntl(out_wpipe[i], F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(out_wpipe[i], F_SETFL, (int)((unsigned int)fl | (unsigned int)O_NONBLOCK));
+        }
     }
     return true;
+}
+
+static void seed_startup_vv_if_needed(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    assert(net->store.identity.loaded);
+
+    pthread_mutex_lock(&net->lock);
+    const bool empty_vv = is_empty_vv_json(net->store.local_vv_json);
+    const scratch_format_mode_t fmt = net->cfg.editor_format_mode;
+    pthread_mutex_unlock(&net->lock);
+    if (!empty_vv) {
+        return;
+    }
+
+    char *text = NULL;
+    size_t len = 0U;
+    if (scratch_storage_load_buffer(&net->paths, fmt, &text, &len) == SCRATCH_STORAGE_OK) {
+        free(text);
+        if (len > 0U) {
+            scratch_peer_store_t snap;
+            char seeded_vv[SCRATCH_VV_JSON_MAX] = "{}";
+            pthread_mutex_lock(&net->lock);
+            snap = net->store;
+            pthread_mutex_unlock(&net->lock);
+            seed_empty_vv_if_buffer_nonempty(net, &snap, len, seeded_vv);
+            scratch_peer_store_zeroize(&snap);
+        }
+    }
+}
+
+static void start_ble_transport_if_enabled(
+    scratch_sync_net_t *net,
+    bool ble_enabled,
+    const char *local_id
+) {
+    assert(net != NULL);
+    assert(local_id != NULL);
+    if (!ble_enabled) {
+        return;
+    }
+    net->ble = scratch_ble_sync_create(local_id, on_ble_stream_connected, net);
+    if (net->ble != NULL) {
+        scratch_ble_sync_set_addr_callback(net->ble, on_ble_stream_connected_ex);
+        net->ble_active = scratch_ble_sync_start(net->ble);
+    }
 }
 
 bool scratch_sync_net_start(scratch_sync_net_t *net) {
@@ -4272,6 +5977,8 @@ bool scratch_sync_net_start(scratch_sync_net_t *net) {
     if (!enabled) {
         return true;
     }
+
+    seed_startup_vv_if_needed(net);
 
     int lfd = -1;
     uint16_t bound_port = 0U;
@@ -4296,10 +6003,7 @@ bool scratch_sync_net_start(scratch_sync_net_t *net) {
     pthread_mutex_unlock(&net->lock);
 
     start_avahi_mdns(net);
-    if (ble_enabled) {
-        net->ble = scratch_ble_sync_create(local_id, on_ble_stream_connected, net);
-        net->ble_active = (net->ble != NULL) && scratch_ble_sync_start(net->ble);
-    }
+    start_ble_transport_if_enabled(net, ble_enabled, local_id);
     if (pthread_create(&net->worker_thread, NULL, sync_worker_main, net) != 0) {
         scratch_sync_net_stop(net);
         return false;
@@ -4332,37 +6036,49 @@ static void drain_inbound_threads(scratch_sync_net_t *net) {
     assert(net != NULL);
     _Static_assert(SYNC_MAX_INBOUND_CONNS == 4U, "max inbound conns must be 4");
 
-    struct timespec deadline;
-    (void)clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_sec += 10;
+    pthread_mutex_lock(&net->lock);
+    for (size_t step = 0U; step < 1200U && net->active_inbound_conns > 0U; ++step) {
+        for (size_t i = 0U; i < SYNC_MAX_INBOUND_CONNS; ++i) {
+            if (net->inbound_fds[i] >= 0) {
+                (void)shutdown(net->inbound_fds[i], SHUT_RDWR);
+            }
+        }
+        for (size_t i = 0U; i < SCRATCHSYNC_MAX_PEERS; ++i) {
+            if (net->active_syncs[i].active && net->active_syncs[i].fd >= 0) {
+                (void)shutdown(net->active_syncs[i].fd, SHUT_RDWR);
+            }
+        }
+        struct timespec dl;
+        (void)clock_gettime(CLOCK_MONOTONIC, &dl);
+        dl.tv_nsec += 50000000L;
+        if (dl.tv_nsec >= 1000000000L) {
+            dl.tv_sec += 1;
+            dl.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&net->inbound_cond, &net->lock, &dl);
+    }
+    pthread_mutex_unlock(&net->lock);
+}
+
+static void sync_net_stop_internal(scratch_sync_net_t *net, bool notify_event) {
+    assert(net != NULL);
+    assert(net->listen_fd >= -1);
 
     pthread_mutex_lock(&net->lock);
+    net->stop_requested = true;
+    net->ble_scan_requested = false;
+    net->mdns_clear_pair_pending = false;
+    net->responder_qr_ready = false;
+    net->responder_pin_ready = false;
+    net->responder_expires_mono_ms = 0U;
+    net->responder_pair_failures = 0U;
+    sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
     for (size_t i = 0U; i < SCRATCHSYNC_MAX_PEERS; ++i) {
         if (net->active_syncs[i].active && net->active_syncs[i].fd >= 0) {
             (void)shutdown(net->active_syncs[i].fd, SHUT_RDWR);
         }
     }
-    for (size_t i = 0U; i < 64U && net->active_inbound_conns > 0U; ++i) {
-        if (pthread_cond_timedwait(&net->inbound_cond, &net->lock, &deadline) == ETIMEDOUT) {
-            break;
-        }
-    }
-    pthread_mutex_unlock(&net->lock);
-}
-
-void scratch_sync_net_stop(scratch_sync_net_t *net) {
-    assert(net != NULL);
-    if (net == NULL) {
-        return;
-    }
-    assert(net->listen_fd >= -1);
-
-    pthread_mutex_lock(&net->lock);
-    net->stop_requested = true;
-    net->responder_qr_ready = false;
-    net->responder_expires_mono_ms = 0U;
-    net->responder_pair_failures = 0U;
-    sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
     const bool join_worker = net->worker_started;
     pthread_mutex_unlock(&net->lock);
 
@@ -4377,6 +6093,7 @@ void scratch_sync_net_stop(scratch_sync_net_t *net) {
         net->ble = NULL;
     }
     drain_inbound_threads(net);
+    flush_dirty_vv_unlocked(net);
 
     pthread_mutex_lock(&net->lock);
     net->worker_started = false;
@@ -4397,7 +6114,18 @@ void scratch_sync_net_stop(scratch_sync_net_t *net) {
         net->wake_pipe[1] = -1;
     }
     pthread_mutex_unlock(&net->lock);
-    post_event_cb(net);
+    if (notify_event) {
+        post_event_cb(net);
+    }
+}
+
+void scratch_sync_net_stop(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    if (net == NULL) {
+        return;
+    }
+    assert(net->listen_fd >= -1);
+    sync_net_stop_internal(net, true);
 }
 
 void scratch_sync_net_destroy(scratch_sync_net_t *net) {
@@ -4406,10 +6134,19 @@ void scratch_sync_net_destroy(scratch_sync_net_t *net) {
         return;
     }
     assert(net->listen_fd >= -1);
-    scratch_sync_net_stop(net);
+    if (net->idle_guard != NULL) {
+        idle_guard_cancel_all(net->idle_guard, true);
+    }
+    sync_net_stop_internal(net, false);
+    if (net->idle_guard != NULL) {
+        idle_guard_cancel_all(net->idle_guard, true);
+        idle_guard_unref(net->idle_guard);
+        net->idle_guard = NULL;
+    }
     scratch_peer_store_zeroize(&net->store);
     (void)pthread_cond_destroy(&net->inbound_cond);
     (void)pthread_cond_destroy(&net->pair_cond);
+    (void)pthread_mutex_destroy(&net->merge_lock);
     (void)pthread_mutex_destroy(&net->lock);
     free(net);
 }
@@ -4421,11 +6158,11 @@ void scratch_sync_net_sync_now(scratch_sync_net_t *net) {
     }
     assert(net->listen_fd >= -1);
 
-    if (net->ble != NULL && net->ble_active) {
-        scratch_ble_sync_trigger_scan(net->ble);
-    }
     pthread_mutex_lock(&net->lock);
     net->sync_requested = true;
+    if (net->ble != NULL && net->ble_active) {
+        net->ble_scan_requested = true;
+    }
     wake_worker_pipe(net);
     pthread_mutex_unlock(&net->lock);
 }
@@ -4437,13 +6174,27 @@ void scratch_sync_net_notify_local_edit(scratch_sync_net_t *net) {
     }
     assert(net->store.identity.loaded);
 
+    bool flush_now = false;
     pthread_mutex_lock(&net->lock);
-    (void)scratch_peer_store_bump_local_vv(&net->store);
-    if (net->running && net->store.peer_count > 0U) {
-        net->next_debounce_ms = now_mono_ms() + 400U;
+    if (!net->cfg.sync_enabled && net->store.peer_count == 0U) {
+        pthread_mutex_unlock(&net->lock);
+        return;
+    }
+    (void)scratch_peer_store_bump_local_vv_mem(&net->store);
+    net->vv_dirty = true;
+    if (net->running) {
+        if (net->store.peer_count > 0U) {
+            net->next_debounce_ms = now_mono_ms() + 400U;
+        }
         wake_worker_pipe(net);
+    } else {
+        flush_now = true;
     }
     pthread_mutex_unlock(&net->lock);
+
+    if (flush_now) {
+        flush_dirty_vv_unlocked(net);
+    }
 }
 
 static uint8_t *build_responder_uri_snapshot(
@@ -4507,6 +6258,7 @@ bool scratch_sync_net_begin_pair_responder(scratch_sync_net_t *net) {
     }
 
     pthread_mutex_lock(&net->lock);
+    const bool had_pin = net->responder_pin_ready;
     memset(&net->pair_info, 0, sizeof(net->pair_info));
     net->pair_info.active = true;
     net->pair_info.is_responder = true;
@@ -4517,7 +6269,16 @@ bool scratch_sync_net_begin_pair_responder(scratch_sync_net_t *net) {
     net->responder_expires_mono_ms = expires_mono;
     net->responder_pair_failures = 0U;
     net->responder_qr_ready = true;
+    net->responder_pin_ready = false;
+    net->pairing_succeeded = false;
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Waiting for QR scan...");
+    wake_worker_pipe(net);
     pthread_mutex_unlock(&net->lock);
+
+    if (had_pin) {
+        update_mdns_pair_flag(net, false);
+    }
 
     scratchsync_free_bytes(uri, uri_len);
     sync_secure_zero(psk, sizeof(psk));
@@ -4542,11 +6303,7 @@ static bool parse_pair_meta_json(const uint8_t *meta, size_t meta_len, pair_work
         if (strcmp(key, "name") == 0) {
             ok = sjp_str_fixed(&p, pa->remote_name, sizeof(pa->remote_name));
         } else if (strcmp(key, "endpoints") == 0) {
-            name_list_t eps;
-            ok = sjp_name_array(&p, &eps, SCRATCH_PEER_MAX_ENDPOINTS);
-            for (size_t e = 0U; ok && e < eps.count && e < SCRATCH_PEER_MAX_ENDPOINTS; ++e) {
-                (void)snprintf(pa->endpoints[pa->endpoint_count++], SCRATCH_PEER_ENDPOINT_MAX, "%s", eps.items[e]);
-            }
+            ok = sjp_endpoint_array(&p, pa->endpoints, &pa->endpoint_count);
         } else if (strcmp(key, "ble_hint") == 0) {
             sjp_ws(&p);
             if (p.pos + 4U <= p.len && memcmp(p.src + p.pos, "null", 4U) == 0) {
@@ -4639,6 +6396,9 @@ bool scratch_sync_net_confirm_pair_sas(scratch_sync_net_t *net, bool accept) {
     const bool waiting = net->pair_info.awaiting_sas_confirm;
     if (waiting) {
         net->pair_decision = accept ? 1 : -1;
+        if (!accept && net->pair_info.is_responder && net->pair_fd >= 0) {
+            (void)shutdown(net->pair_fd, SHUT_RDWR);
+        }
         (void)pthread_cond_broadcast(&net->pair_cond);
     }
     pthread_mutex_unlock(&net->lock);
@@ -4654,12 +6414,20 @@ void scratch_sync_net_cancel_pair(scratch_sync_net_t *net) {
 
     join_pair_thread_if_started(net);
     pthread_mutex_lock(&net->lock);
+    const bool had_pin = net->responder_pin_ready;
     net->responder_qr_ready = false;
+    net->responder_pin_ready = false;
     net->responder_expires_mono_ms = 0U;
     net->responder_pair_failures = 0U;
+    net->pairing_succeeded = false;
+    net->pairing_stage[0] = '\0';
     sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    sync_secure_zero(net->responder_pin, sizeof(net->responder_pin));
     memset(&net->pair_info, 0, sizeof(net->pair_info));
     pthread_mutex_unlock(&net->lock);
+    if (had_pin) {
+        update_mdns_pair_flag(net, false);
+    }
     post_event_cb(net);
 }
 
@@ -4675,11 +6443,20 @@ void scratch_sync_net_get_status(scratch_sync_net_t *net, scratch_sync_status_in
     out->state = net->state;
     out->enabled = net->cfg.sync_enabled;
     out->mdns_active = net->mdns_active;
+    out->mdns_fallback_active = net->mdns_fallback_active;
     out->ble_active = net->ble_active;
+    out->pairing_pin_active = net->responder_pin_ready;
+    out->pairing_succeeded = net->pairing_succeeded;
     out->listen_port = net->listen_port;
     out->peer_count = net->store.peer_count;
     out->last_sync_unix = net->last_sync_unix;
     (void)snprintf(out->local_peer_id, sizeof(out->local_peer_id), "%s", net->store.identity.peer_id);
+    if (net->responder_pin_ready) {
+        (void)snprintf(out->pairing_pin, sizeof(out->pairing_pin), "%s", net->responder_pin);
+    }
+    (void)snprintf(out->pairing_stage, sizeof(out->pairing_stage), "%s", net->pairing_stage);
+    (void)snprintf(out->last_paired_peer_id, sizeof(out->last_paired_peer_id), "%s", net->last_paired_peer_id);
+    (void)snprintf(out->last_paired_peer_name, sizeof(out->last_paired_peer_name), "%s", net->last_paired_peer_name);
     (void)snprintf(out->last_error, sizeof(out->last_error), "%s", net->last_error);
     pthread_mutex_unlock(&net->lock);
 }
@@ -4716,6 +6493,222 @@ size_t scratch_sync_net_list_peers(
     return n;
 }
 
+static int compare_nearby_peers(const void *a, const void *b) {
+    assert(a != NULL);
+    assert(b != NULL);
+    const scratch_nearby_peer_t *pa = (const scratch_nearby_peer_t *)a;
+    const scratch_nearby_peer_t *pb = (const scratch_nearby_peer_t *)b;
+    if (pa->ready_to_pair != pb->ready_to_pair) {
+        return pa->ready_to_pair ? -1 : 1;
+    }
+    const int ncmp = strcmp(pa->name, pb->name);
+    return (ncmp != 0) ? ncmp : strcmp(pa->peer_id, pb->peer_id);
+}
+
+size_t scratch_sync_net_list_nearby_peers(
+    scratch_sync_net_t *net,
+    scratch_nearby_peer_t *out_peers,
+    size_t max_peers
+) {
+    assert(net != NULL);
+    assert(out_peers != NULL || max_peers == 0U);
+
+    if (net == NULL) {
+        return 0U;
+    }
+    if (net->mdns_fallback != NULL) {
+        scratch_mdns_fallback_trigger_browse(net->mdns_fallback);
+    }
+    if (out_peers == NULL || max_peers == 0U) {
+        return 0U;
+    }
+
+    scratch_nearby_peer_t list[SYNC_MAX_DISCOVERED_PEERS];
+    size_t count = 0U;
+    pthread_mutex_lock(&net->lock);
+    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
+        const mdns_peer_entry_t *e = &net->mdns_peers[i];
+        if (e->host[0] == '\0' || e->port == 0U
+            || strcmp(e->peer_id, net->store.identity.peer_id) == 0
+            || scratch_peer_store_find_by_id(&net->store, e->peer_id) != NULL) {
+            continue;
+        }
+        scratch_nearby_peer_t *dst = &list[count++];
+        memset(dst, 0, sizeof(*dst));
+        (void)snprintf(dst->peer_id, sizeof(dst->peer_id), "%s", e->peer_id);
+        (void)snprintf(dst->name, sizeof(dst->name), "%s", e->name);
+        (void)snprintf(dst->host, sizeof(dst->host), "%s", e->host);
+        dst->port = e->port;
+        dst->ready_to_pair = e->ready_to_pair;
+    }
+    pthread_mutex_unlock(&net->lock);
+
+    if (count > 1U) {
+        qsort(list, count, sizeof(list[0]), compare_nearby_peers);
+    }
+    const size_t cap = (max_peers < SCRATCH_NEARBY_MAX_PEERS) ? max_peers : SCRATCH_NEARBY_MAX_PEERS;
+    const size_t emit = (count < cap) ? count : cap;
+    if (emit > 0U) {
+        memcpy(out_peers, list, emit * sizeof(out_peers[0]));
+    }
+    return emit;
+}
+
+bool scratch_sync_net_start_pin_pair(
+    scratch_sync_net_t *net,
+    char out_pin[SCRATCHSYNC_PIN_BUF_LEN],
+    uint64_t *out_expires_unix
+) {
+    assert(net != NULL);
+    if (net == NULL) {
+        return false;
+    }
+    assert(net->store.identity.loaded);
+
+    join_pair_thread_if_started(net);
+    if (!net->running && net->cfg.sync_enabled && !scratch_sync_net_start(net)) {
+        return false;
+    }
+    char pin[SCRATCHSYNC_PIN_BUF_LEN];
+    if (scratchsync_generate_pin(pin, sizeof(pin)) != SCRATCHSYNC_OK) {
+        return false;
+    }
+    const uint64_t expires = now_unix_secs() + SYNC_PAIRING_TTL_SECS;
+    const uint64_t expires_mono = now_mono_ms() + ((uint64_t)SYNC_PAIRING_TTL_SECS * 1000U);
+
+    pthread_mutex_lock(&net->lock);
+    memset(&net->pair_info, 0, sizeof(net->pair_info));
+    net->pair_info.active = true;
+    net->pair_info.is_responder = true;
+    net->pair_info.expires_unix = expires;
+    net->responder_qr_ready = false;
+    sync_secure_zero(net->responder_qr_psk, sizeof(net->responder_qr_psk));
+    memcpy(net->responder_pin, pin, sizeof(net->responder_pin));
+    net->responder_pin_ready = true;
+    net->responder_expires_mono_ms = expires_mono;
+    net->responder_pair_failures = 0U;
+    net->pairing_succeeded = false;
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Waiting for peer to enter PIN...");
+    wake_worker_pipe(net);
+    pthread_mutex_unlock(&net->lock);
+
+    update_mdns_pair_flag(net, true);
+    if (out_pin != NULL) {
+        memcpy(out_pin, pin, SCRATCHSYNC_PIN_BUF_LEN);
+    }
+    if (out_expires_unix != NULL) {
+        *out_expires_unix = expires;
+    }
+    sync_secure_zero(pin, sizeof(pin));
+    post_event_cb(net);
+    return true;
+}
+
+static bool is_valid_pin6(const char *pin6) {
+    _Static_assert(SCRATCHSYNC_PIN_LEN == 6U, "PIN must be 6 digits");
+    if (pin6 == NULL || strnlen(pin6, SCRATCHSYNC_PIN_BUF_LEN) != SCRATCHSYNC_PIN_LEN) {
+        return false;
+    }
+    assert(pin6[SCRATCHSYNC_PIN_LEN] == '\0');
+    for (size_t i = 0U; i < SCRATCHSYNC_PIN_LEN; ++i) {
+        if (pin6[i] < '0' || pin6[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool scratch_sync_net_pair_with_pin(
+    scratch_sync_net_t *net,
+    const char *host,
+    uint16_t port,
+    const char *pin6
+) {
+    assert(net != NULL);
+    assert(host != NULL && pin6 != NULL);
+
+    if (net == NULL || host == NULL || host[0] == '\0' || port == 0U || !is_valid_pin6(pin6)) {
+        return false;
+    }
+    join_pair_thread_if_started(net);
+
+    pair_worker_arg_t *pa = (pair_worker_arg_t *)calloc(1U, sizeof(pair_worker_arg_t));
+    if (pa == NULL) {
+        return false;
+    }
+    const int ep_n = (strchr(host, ':') != NULL)
+        ? snprintf(pa->endpoints[0], SCRATCH_PEER_ENDPOINT_MAX, "[%s]:%u", host, (unsigned int)port)
+        : snprintf(pa->endpoints[0], SCRATCH_PEER_ENDPOINT_MAX, "%s:%u", host, (unsigned int)port);
+    if (ep_n <= 0 || (size_t)ep_n >= SCRATCH_PEER_ENDPOINT_MAX) {
+        free(pa);
+        return false;
+    }
+    pa->net = net;
+    pa->is_initiator = true;
+    pa->is_pake = true;
+    pa->fd = -1;
+    pa->endpoint_count = 1U;
+    memcpy(pa->pake_pin, pin6, SCRATCHSYNC_PIN_BUF_LEN);
+
+    pthread_mutex_lock(&net->lock);
+    for (size_t i = 0U; i < net->mdns_peer_count && i < SYNC_MAX_DISCOVERED_PEERS; ++i) {
+        if (strcmp(net->mdns_peers[i].host, host) == 0 && net->mdns_peers[i].port == port) {
+            (void)snprintf(pa->remote_name, sizeof(pa->remote_name), "%s", net->mdns_peers[i].name);
+            break;
+        }
+    }
+    memset(&net->pair_info, 0, sizeof(net->pair_info));
+    net->pair_info.active = true;
+    net->pair_info.is_responder = false;
+    net->pair_info.expires_unix = now_unix_secs() + SYNC_PAIRING_TTL_SECS;
+    net->pairing_succeeded = false;
+    (void)snprintf(net->pairing_stage, sizeof(net->pairing_stage), "Verifying PIN & PQ keys...");
+    const bool spawned = (pthread_create(&net->pair_thread, NULL, pair_worker_main, pa) == 0);
+    net->pair_thread_started = spawned;
+    net->pair_thread_finished = false;
+    if (!spawned) {
+        net->pair_info.active = false;
+    }
+    pthread_mutex_unlock(&net->lock);
+
+    if (!spawned) {
+        sync_secure_zero(pa, sizeof(*pa));
+        free(pa);
+        return false;
+    }
+    post_event_cb(net);
+    return true;
+}
+
+bool scratch_sync_net_peer_safety_words(
+    scratch_sync_net_t *net,
+    const char *peer_id,
+    char *out_buf,
+    size_t out_cap
+) {
+    assert(net != NULL);
+    assert(peer_id != NULL && out_buf != NULL);
+
+    if (net == NULL || peer_id == NULL || out_buf == NULL || out_cap == 0U) {
+        return false;
+    }
+    uint8_t local_pub[SCRATCHSYNC_KEY_LEN];
+    uint8_t peer_pub[SCRATCHSYNC_KEY_LEN];
+    bool found = false;
+    pthread_mutex_lock(&net->lock);
+    const scratch_peer_record_t *peer = scratch_peer_store_find_by_id(&net->store, peer_id);
+    if (peer != NULL && net->store.identity.loaded) {
+        memcpy(local_pub, net->store.identity.pub_key, SCRATCHSYNC_KEY_LEN);
+        memcpy(peer_pub, peer->pub_key, SCRATCHSYNC_KEY_LEN);
+        found = true;
+    }
+    pthread_mutex_unlock(&net->lock);
+    if (!found) {
+        return false;
+    }
+    return scratchsync_identity_safety_words(local_pub, peer_pub, out_buf, out_cap) == SCRATCHSYNC_OK;
+}
+
 bool scratch_sync_net_unpair_peer(scratch_sync_net_t *net, const char *peer_id) {
     assert(net != NULL);
     assert(peer_id != NULL);
@@ -4746,6 +6739,26 @@ bool scratch_sync_net_add_peer_endpoint(
     }
     pthread_mutex_lock(&net->lock);
     const bool ok = (scratch_peer_store_add_endpoint(&net->store, peer_id, endpoint) == SCRATCH_PEER_OK);
+    pthread_mutex_unlock(&net->lock);
+    if (ok) {
+        post_event_cb(net);
+    }
+    return ok;
+}
+
+bool scratch_sync_net_reload_peers(scratch_sync_net_t *net) {
+    assert(net != NULL);
+    if (net == NULL) {
+        return false;
+    }
+    assert(net->store.identity.loaded);
+
+    pthread_mutex_lock(&net->lock);
+    const bool ok = (scratch_peer_store_reload_peers(&net->store) == SCRATCH_PEER_OK);
+    if (ok && net->running) {
+        net->sync_requested = true;
+        wake_worker_pipe(net);
+    }
     pthread_mutex_unlock(&net->lock);
     if (ok) {
         post_event_cb(net);

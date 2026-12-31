@@ -24,6 +24,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,7 @@
 #include <unistd.h>
 
 /** Application semantic version string. */
-#define SCRATCH_CLI_VERSION "1.1.1"
+#define SCRATCH_CLI_VERSION "1.2.0"
 
 /** Maximum CLI argument count accepted by parser. */
 #define SCRATCH_CLI_MAX_ARGS 256
@@ -69,6 +70,23 @@
 
 /** Socket timeout in seconds for CLI pairing TCP operations. */
 #define SCRATCH_CLI_NET_TIMEOUT_SECS 10
+
+/** Maximum socket send/recv loop iterations per CLI frame. */
+#define SCRATCH_CLI_MAX_IO_LOOPS 4096U
+
+/** Post-pair first-sync accept wait window in milliseconds (host mode). */
+#define SCRATCH_CLI_FIRST_SYNC_WAIT_MS 3000
+
+/** Maximum scan length for 6-digit PIN normalization. */
+#define SCRATCH_CLI_PIN_SCAN_MAX 32U
+
+/** Local parse tracker for subcommand-specific option validation. */
+typedef struct {
+    bool saw_remove;
+    bool saw_add_endpoint;
+    bool saw_pin;
+    bool saw_connect;
+} cli_parse_state_t;
 
 /** ANSI style escape sequences. */
 #define ANSI_RESET  "\x1b[0m"
@@ -173,12 +191,21 @@ static void cli_fprint_json_str(FILE *fp, const char *s) {
     (void)fputc('"', fp);
 }
 
-static void cli_notify_daemon_reload(const scratch_xdg_paths_t *paths) {
+static void cli_ignore_sigpipe(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    assert(SIGPIPE > 0);
+    assert(sa.sa_handler == SIG_IGN);
+    (void)sigaction(SIGPIPE, &sa, NULL);
+}
+
+static void cli_notify_daemon_reload_peers(const scratch_xdg_paths_t *paths) {
     assert(paths != NULL);
     assert(paths->control_sock[0] != '\0');
     scratch_ipc_response_t resp;
     memset(&resp, 0, sizeof(resp));
-    if (scratch_ipc_send(paths->control_sock, IPC_OP_RELOAD_DISK, 0U, NULL, 0U, &resp)
+    if (scratch_ipc_send(paths->control_sock, SCRATCH_IPC_OP_RELOAD_PEERS, 0U, NULL, 0U, &resp)
         == SCRATCH_IPC_OK) {
         scratch_ipc_response_free(&resp);
     }
@@ -385,11 +412,102 @@ static bool cli_parse_flag_with_value(
     return cli_parse_expr_flag(argc, argv, idx, opts, err_buf, err_cap, out_handled);
 }
 
+static bool cli_is_known_subcommand(const char *arg) {
+    assert(arg != NULL);
+    assert(arg[0] != '\0');
+    return strcmp(arg, "cat") == 0 || strcmp(arg, "toggle") == 0
+        || strcmp(arg, "show") == 0 || strcmp(arg, "hide") == 0
+        || strcmp(arg, "pair") == 0 || strcmp(arg, "sync") == 0
+        || strcmp(arg, "status") == 0 || strcmp(arg, "peers") == 0
+        || strcmp(arg, "emacs-inject") == 0;
+}
+
+static bool cli_normalize_pin6(const char *raw, char out_pin[SCRATCHSYNC_PIN_BUF_LEN]) {
+    assert(raw != NULL);
+    assert(out_pin != NULL);
+
+    size_t n = 0U;
+    for (size_t i = 0U; i < SCRATCH_CLI_PIN_SCAN_MAX && raw[i] != '\0'; ++i) {
+        const unsigned char c = (unsigned char)raw[i];
+        if (c >= (unsigned char)'0' && c <= (unsigned char)'9') {
+            if (n >= SCRATCHSYNC_PIN_LEN) {
+                return false;
+            }
+            out_pin[n++] = (char)c;
+        } else if (c != (unsigned char)' ' && c != (unsigned char)'-') {
+            return false;
+        }
+    }
+    if (n != SCRATCHSYNC_PIN_LEN) {
+        return false;
+    }
+    out_pin[SCRATCHSYNC_PIN_LEN] = '\0';
+    return true;
+}
+
+static bool cli_parse_pair_flags(
+    int argc,
+    char **argv,
+    int *idx,
+    scratch_cli_opts_t *opts,
+    cli_parse_state_t *pstate,
+    char *err_buf,
+    size_t err_cap,
+    bool *out_handled
+) {
+    assert(argv != NULL && idx != NULL && opts != NULL);
+    assert(pstate != NULL && out_handled != NULL);
+
+    const char *arg = argv[*idx];
+    *out_handled = true;
+
+    if (strcmp(arg, "--pin") == 0) {
+        pstate->saw_pin = true;
+        const int next = *idx + 1;
+        if (next < argc && argv[next] != NULL && argv[next][0] != '\0'
+            && argv[next][0] != '-' && !cli_is_known_subcommand(argv[next])) {
+            opts->peer_id = argv[next];
+            *idx = next;
+        } else {
+            opts->peer_id = "";
+        }
+        return true;
+    }
+    if (strncmp(arg, "--pin=", 6U) == 0) {
+        pstate->saw_pin = true;
+        opts->peer_id = arg + 6;
+        return true;
+    }
+    if (strcmp(arg, "--connect") == 0) {
+        if (*idx + 1 >= argc || argv[*idx + 1] == NULL || argv[*idx + 1][0] == '\0') {
+            cli_set_err(err_buf, err_cap, "missing HOST:PORT argument for --connect");
+            return false;
+        }
+        *idx += 1;
+        pstate->saw_connect = true;
+        opts->peer_endpoint = argv[*idx];
+        return true;
+    }
+    if (strncmp(arg, "--connect=", 10U) == 0) {
+        if (arg[10] == '\0') {
+            cli_set_err(err_buf, err_cap, "empty HOST:PORT argument for --connect=");
+            return false;
+        }
+        pstate->saw_connect = true;
+        opts->peer_endpoint = arg + 10;
+        return true;
+    }
+
+    *out_handled = false;
+    return true;
+}
+
 static bool cli_parse_peer_flags(
     int argc,
     char **argv,
     int *idx,
     scratch_cli_opts_t *opts,
+    cli_parse_state_t *pstate,
     char *err_buf,
     size_t err_cap,
     bool *out_handled
@@ -397,7 +515,7 @@ static bool cli_parse_peer_flags(
     assert(argv != NULL);
     assert(idx != NULL);
     assert(opts != NULL);
-    assert(out_handled != NULL);
+    assert(pstate != NULL && out_handled != NULL);
 
     const char *arg = argv[*idx];
     *out_handled = true;
@@ -407,11 +525,12 @@ static bool cli_parse_peer_flags(
             cli_set_err(err_buf, err_cap, "missing peer ID for --remove");
             return false;
         }
-        if (opts->peer_endpoint != NULL) {
+        if (pstate->saw_add_endpoint) {
             cli_set_err(err_buf, err_cap, "--remove cannot be combined with --add-endpoint");
             return false;
         }
         *idx += 1;
+        pstate->saw_remove = true;
         opts->peer_remove = true;
         opts->peer_id = argv[*idx];
         return true;
@@ -422,10 +541,11 @@ static bool cli_parse_peer_flags(
             cli_set_err(err_buf, err_cap, "usage: peers --add-endpoint <peer_id> <host:port>");
             return false;
         }
-        if (opts->peer_remove) {
+        if (pstate->saw_remove) {
             cli_set_err(err_buf, err_cap, "--add-endpoint cannot be combined with --remove");
             return false;
         }
+        pstate->saw_add_endpoint = true;
         opts->peer_id = argv[*idx + 1];
         opts->peer_endpoint = argv[*idx + 2];
         *idx += 2;
@@ -576,6 +696,51 @@ static bool cli_parse_subcommand(
     return cli_set_primary_cmd(opts, sub, err_buf, err_cap);
 }
 
+static bool cli_validate_parsed_opts(
+    const scratch_cli_opts_t *opts,
+    const cli_parse_state_t *pstate,
+    char *err_buf,
+    size_t err_cap
+) {
+    assert(opts != NULL);
+    assert(pstate != NULL);
+
+    const bool is_meta = (opts->cmd == SCRATCH_CMD_HELP || opts->cmd == SCRATCH_CMD_VERSION);
+    if ((pstate->saw_remove || pstate->saw_add_endpoint)
+        && opts->cmd != SCRATCH_CMD_PEERS && !is_meta) {
+        cli_set_err(err_buf, err_cap, "--remove/--add-endpoint require the 'peers' subcommand");
+        return false;
+    }
+    if ((pstate->saw_pin || pstate->saw_connect) && opts->cmd != SCRATCH_CMD_PAIR && !is_meta) {
+        cli_set_err(err_buf, err_cap, "--pin/--connect require the 'pair' subcommand");
+        return false;
+    }
+    if (pstate->saw_connect && !pstate->saw_pin) {
+        cli_set_err(err_buf, err_cap, "--connect requires --pin <6digits>");
+        return false;
+    }
+    if (pstate->saw_connect && (opts->peer_id == NULL || opts->peer_id[0] == '\0')) {
+        cli_set_err(err_buf, err_cap, "--connect requires a 6-digit code with --pin <6digits>");
+        return false;
+    }
+    if (pstate->saw_pin && opts->peer_id != NULL && opts->peer_id[0] != '\0') {
+        char norm[SCRATCHSYNC_PIN_BUF_LEN];
+        if (!cli_normalize_pin6(opts->peer_id, norm)) {
+            cli_set_err(err_buf, err_cap, "--pin code must be exactly 6 digits");
+            return false;
+        }
+        if (!pstate->saw_connect) {
+            cli_set_err(err_buf, err_cap, "--pin <6digits> requires --connect <host:port>");
+            return false;
+        }
+    }
+    if ((pstate->saw_pin || pstate->saw_connect) && opts->arg_text != NULL) {
+        cli_set_err(err_buf, err_cap, "--pin/--connect cannot be combined with a pairing URI");
+        return false;
+    }
+    return true;
+}
+
 bool scratch_cli_parse(
     int argc,
     char **argv,
@@ -592,6 +757,8 @@ bool scratch_cli_parse(
     assert(argc <= SCRATCH_CLI_MAX_ARGS);
 
     memset(out_opts, 0, sizeof(*out_opts));
+    cli_parse_state_t pstate;
+    memset(&pstate, 0, sizeof(pstate));
     if (err_buf != NULL && err_cap > 0U) {
         err_buf[0] = '\0';
     }
@@ -615,7 +782,13 @@ bool scratch_cli_parse(
         if (handled) {
             continue;
         }
-        if (!cli_parse_peer_flags(argc, argv, &i, out_opts, err_buf, err_cap, &handled)) {
+        if (!cli_parse_peer_flags(argc, argv, &i, out_opts, &pstate, err_buf, err_cap, &handled)) {
+            return false;
+        }
+        if (handled) {
+            continue;
+        }
+        if (!cli_parse_pair_flags(argc, argv, &i, out_opts, &pstate, err_buf, err_cap, &handled)) {
             return false;
         }
         if (handled) {
@@ -630,14 +803,7 @@ bool scratch_cli_parse(
         }
     }
 
-    if ((out_opts->peer_remove || out_opts->peer_endpoint != NULL)
-        && out_opts->cmd != SCRATCH_CMD_PEERS
-        && out_opts->cmd != SCRATCH_CMD_HELP
-        && out_opts->cmd != SCRATCH_CMD_VERSION) {
-        cli_set_err(err_buf, err_cap, "--remove/--add-endpoint require the 'peers' subcommand");
-        return false;
-    }
-    return true;
+    return cli_validate_parsed_opts(out_opts, &pstate, err_buf, err_cap);
 }
 
 /* ============================== Help & Version ============================== */
@@ -676,7 +842,7 @@ static int cli_cmd_help(const scratch_cli_opts_t *opts) {
     (void)fprintf(stdout, "  %scat%s                 Write raw UTF-8 scratch buffer to stdout\n", c, r);
     (void)fprintf(stdout, "  %stoggle%s              Toggle window visibility (launches GUI if stopped)\n", c, r);
     (void)fprintf(stdout, "  %sshow%s | %shide%s         Show or hide the running scratch window\n", c, r, c, r);
-    (void)fprintf(stdout, "  %spair%s [URI]          Show terminal QR to pair, or dial a pairing URI\n", c, r);
+    (void)fprintf(stdout, "  %spair%s [--pin]        Zero-QR 6-digit PIN pair, QR code, or dial URI/--connect\n", c, r);
     (void)fprintf(stdout, "  %ssync%s                Sync now via daemon or one-shot peer sweep\n", c, r);
     (void)fprintf(stdout, "  %sstatus%s              Show daemon, buffer, and ScratchSync status\n", c, r);
     (void)fprintf(stdout, "  %speers%s [FLAGS]       List, --remove <id>, or --add-endpoint <id> <host:port>\n", c, r);
@@ -697,6 +863,8 @@ static int cli_cmd_help(const scratch_cli_opts_t *opts) {
         "  --occur PATTERN           Filter buffer lines matching PATTERN\n"
         "  --color=auto|always|never Control ANSI color output (honors NO_COLOR)\n"
         "  --no-anim                 Disable terminal countdown/spinner animation\n"
+        "  --pin [CODE]              Pair using 6-digit PIN (omit CODE for host mode)\n"
+        "  --connect HOST:PORT       Connect directly to peer host:port with --pin CODE\n"
         "  --ascii                   Render ASCII-only QR code for 'scratch pair'\n"
         "  --json                    Machine-readable JSON for status / peers\n\n",
         stdout
@@ -1139,7 +1307,7 @@ static void cli_set_socket_timeouts(int fd, int secs) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
 }
 
-static int cli_open_ephemeral_listener(uint16_t *out_port) {
+static int cli_try_bind_listener(uint16_t bind_port, uint16_t *out_port) {
     assert(out_port != NULL);
     *out_port = 0U;
 
@@ -1154,7 +1322,7 @@ static int cli_open_ephemeral_listener(uint16_t *out_port) {
         memset(&addr6, 0, sizeof(addr6));
         addr6.sin6_family = AF_INET6;
         addr6.sin6_addr = in6addr_any;
-        addr6.sin6_port = 0U;
+        addr6.sin6_port = htons(bind_port);
 
         if (bind(fd, (const struct sockaddr *)&addr6, (socklen_t)sizeof(addr6)) == 0
             && listen(fd, 4) == 0) {
@@ -1179,7 +1347,7 @@ static int cli_open_ephemeral_listener(uint16_t *out_port) {
     memset(&addr4, 0, sizeof(addr4));
     addr4.sin_family = AF_INET;
     addr4.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr4.sin_port = 0U;
+    addr4.sin_port = htons(bind_port);
     if (bind(fd, (const struct sockaddr *)&addr4, (socklen_t)sizeof(addr4)) != 0
         || listen(fd, 4) != 0) {
         (void)close(fd);
@@ -1193,6 +1361,22 @@ static int cli_open_ephemeral_listener(uint16_t *out_port) {
     *out_port = ntohs(addr4.sin_port);
     assert(*out_port != 0U);
     return fd;
+}
+
+static int cli_open_pair_listener(uint16_t preferred_port, uint16_t *out_port) {
+    assert(out_port != NULL);
+    *out_port = 0U;
+
+    if (preferred_port > 0U) {
+        const int fd = cli_try_bind_listener(preferred_port, out_port);
+        if (fd >= 0) {
+            assert(*out_port != 0U);
+            return fd;
+        }
+    }
+    const int ephem_fd = cli_try_bind_listener(0U, out_port);
+    assert(ephem_fd < 0 || *out_port != 0U);
+    return ephem_fd;
 }
 
 static bool cli_split_endpoint(
@@ -1430,6 +1614,9 @@ static void cli_format_peer_ip(int fd, uint16_t default_port, char *out, size_t 
     assert(out != NULL && out_cap > 0U);
     out[0] = '\0';
 
+    if (default_port == 0U) {
+        return;
+    }
     struct sockaddr_storage ss;
     socklen_t slen = (socklen_t)sizeof(ss);
     if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) {
@@ -1483,6 +1670,236 @@ static void cli_print_pairing_qr(
     (void)fflush(stdout);
 }
 
+static bool cli_sock_write_all(int fd, const uint8_t *buf, size_t len) {
+    assert(fd >= 0);
+    assert(buf != NULL || len == 0U);
+
+    size_t off = 0U;
+    for (size_t i = 0U; i < SCRATCH_CLI_MAX_IO_LOOPS && off < len; ++i) {
+        const ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return off == len;
+}
+
+static bool cli_sock_read_exact(int fd, uint8_t *buf, size_t len) {
+    assert(fd >= 0);
+    assert(buf != NULL || len == 0U);
+
+    size_t off = 0U;
+    for (size_t i = 0U; i < SCRATCH_CLI_MAX_IO_LOOPS && off < len; ++i) {
+        const ssize_t n = recv(fd, buf + off, len - off, 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return off == len;
+}
+
+static bool cli_write_outer_frame(int fd, const uint8_t *data, size_t len, bool is_hs) {
+    assert(fd >= 0);
+    assert(data != NULL);
+
+    const size_t min_len = is_hs ? 1U : SCRATCHSYNC_MIN_TRANSPORT_BYTES;
+    const size_t max_len = is_hs ? SCRATCHSYNC_MAX_HANDSHAKE_BYTES : SCRATCHSYNC_MAX_TRANSPORT_BYTES;
+    if (len < min_len || len > max_len) {
+        return false;
+    }
+    uint8_t hdr[2];
+    hdr[0] = (uint8_t)((len >> 8U) & 0xFFU);
+    hdr[1] = (uint8_t)(len & 0xFFU);
+    return cli_sock_write_all(fd, hdr, 2U) && cli_sock_write_all(fd, data, len);
+}
+
+static bool cli_read_outer_frame(
+    int fd,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len,
+    bool is_hs
+) {
+    assert(fd >= 0);
+    assert(out != NULL && out_len != NULL);
+
+    *out_len = 0U;
+    uint8_t hdr[2];
+    if (!cli_sock_read_exact(fd, hdr, 2U)) {
+        return false;
+    }
+    const size_t len = ((size_t)hdr[0] << 8U) | (size_t)hdr[1];
+    const size_t min_len = is_hs ? 1U : SCRATCHSYNC_MIN_TRANSPORT_BYTES;
+    const size_t max_len = is_hs ? SCRATCHSYNC_MAX_HANDSHAKE_BYTES : SCRATCHSYNC_MAX_TRANSPORT_BYTES;
+    if (len < min_len || len > max_len || len > out_cap) {
+        return false;
+    }
+    if (!cli_sock_read_exact(fd, out, len)) {
+        return false;
+    }
+    *out_len = len;
+    return true;
+}
+
+static bool cli_pair_exchange_nonces(ScratchPairHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t buf[512];
+    uint8_t pbuf[256];
+    uint8_t mtype = 0U;
+    uint16_t flags = 0U;
+    size_t len = 0U;
+    size_t plen = 0U;
+
+    if (is_initiator) {
+        return scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, false)
+            && cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+            && scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK
+            && mtype == SCRATCHSYNC_MSG_PAIR_NONCE;
+    }
+    return cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+        && scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK
+        && mtype == SCRATCHSYNC_MSG_PAIR_NONCE
+        && scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_NONCE, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+        && cli_write_outer_frame(fd, buf, len, false);
+}
+
+static bool cli_pair_exchange_pq_kem(ScratchPairHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t buf[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    uint8_t out_buf[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    size_t len = 0U;
+    size_t out_len = 0U;
+
+    if (is_initiator) {
+        return scratchpair_build_pq_ek(h, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, false)
+            && cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+            && scratchpair_process_pq_ct(h, buf, len) == SCRATCHSYNC_OK;
+    }
+    return cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+        && scratchpair_process_pq_ek_build_ct(h, buf, len, out_buf, sizeof(out_buf), &out_len) == SCRATCHSYNC_OK
+        && cli_write_outer_frame(fd, out_buf, out_len, false);
+}
+
+static bool cli_pair_run_v2_handshake(ScratchPairHandle *h, int fd, bool is_initiator) {
+    assert(h != NULL);
+    assert(fd >= 0);
+
+    uint8_t buf[SCRATCHSYNC_MAX_HANDSHAKE_BYTES];
+    size_t len = 0U;
+    bool ok = false;
+    if (is_initiator) {
+        ok = scratchpair_write_handshake(h, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, true)
+            && cli_read_outer_frame(fd, buf, sizeof(buf), &len, true)
+            && scratchpair_read_handshake(h, buf, len) == SCRATCHSYNC_OK
+            && scratchpair_write_handshake(h, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, true);
+    } else {
+        ok = cli_read_outer_frame(fd, buf, sizeof(buf), &len, true)
+            && scratchpair_read_handshake(h, buf, len) == SCRATCHSYNC_OK
+            && scratchpair_write_handshake(h, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, true)
+            && cli_read_outer_frame(fd, buf, sizeof(buf), &len, true)
+            && scratchpair_read_handshake(h, buf, len) == SCRATCHSYNC_OK;
+    }
+    return ok && scratchpair_is_handshake_done(h) == 1
+        && cli_pair_exchange_nonces(h, fd, is_initiator)
+        && cli_pair_exchange_pq_kem(h, fd, is_initiator);
+}
+
+static bool cli_pair_confirm_and_save(
+    ScratchPairHandle *h,
+    int fd,
+    bool is_initiator,
+    scratch_peer_store_t *store,
+    const char *rname,
+    const char *initial_ep,
+    scratch_peer_record_t *out_peer
+) {
+    assert(h != NULL && store != NULL);
+    assert(fd >= 0 && rname != NULL);
+
+    uint8_t buf[512];
+    uint8_t pbuf[256];
+    uint8_t mtype = 0U;
+    uint16_t flags = 0U;
+    size_t len = 0U;
+    size_t plen = 0U;
+
+    bool ok = false;
+    if (is_initiator) {
+        ok = scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_CONFIRM, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, false)
+            && cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+            && scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK
+            && mtype == SCRATCHSYNC_MSG_PAIR_CONFIRM;
+    } else {
+        ok = cli_read_outer_frame(fd, buf, sizeof(buf), &len, false)
+            && scratchpair_decrypt_frame(h, buf, len, &mtype, &flags, pbuf, sizeof(pbuf), &plen) == SCRATCHSYNC_OK
+            && mtype == SCRATCHSYNC_MSG_PAIR_CONFIRM
+            && scratchpair_encrypt_frame(h, SCRATCHSYNC_MSG_PAIR_CONFIRM, 0U, NULL, 0U, buf, sizeof(buf), &len) == SCRATCHSYNC_OK
+            && cli_write_outer_frame(fd, buf, len, false);
+    }
+    if (!ok) {
+        return false;
+    }
+
+    scratch_peer_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    uint8_t *fin_sas = NULL;
+    size_t fin_sas_len = 0U;
+    const int32_t frc = scratchpair_finalize_credentials(
+        h, rec.peer_id, rec.pub_key, rec.session_psk, &fin_sas, &fin_sas_len
+    );
+    scratchsync_free_bytes(fin_sas, fin_sas_len);
+    if (frc != SCRATCHSYNC_OK) {
+        cli_scrub_bytes(&rec, sizeof(rec));
+        return false;
+    }
+    (void)snprintf(rec.name, sizeof(rec.name), "%s", rname);
+    if (initial_ep != NULL && initial_ep[0] != '\0') {
+        (void)snprintf(rec.endpoints[0], SCRATCH_PEER_ENDPOINT_MAX, "%s", initial_ep);
+        rec.endpoint_count = 1U;
+    }
+    const time_t now_raw = time(NULL);
+    const uint64_t ts = (now_raw > 0) ? (uint64_t)now_raw : 1U;
+    rec.created_unix = ts;
+    rec.last_seen_unix = ts;
+
+    const bool saved = (scratch_peer_store_upsert_peer(store, &rec) == SCRATCH_PEER_OK);
+    if (saved && out_peer != NULL) {
+        *out_peer = rec;
+    }
+    cli_scrub_bytes(&rec, sizeof(rec));
+    return saved;
+}
+
+static void cli_notify_daemon_reload_disk(const scratch_xdg_paths_t *paths) {
+    assert(paths != NULL);
+    assert(paths->control_sock[0] != '\0');
+
+    scratch_ipc_response_t resp;
+    memset(&resp, 0, sizeof(resp));
+    if (scratch_ipc_send(paths->control_sock, IPC_OP_RELOAD_DISK, 0U, NULL, 0U, &resp)
+        == SCRATCH_IPC_OK) {
+        scratch_ipc_response_free(&resp);
+    }
+}
+
 static int cli_finish_pair_handshake(
     const scratch_cli_opts_t *opts,
     const scratch_xdg_paths_t *paths,
@@ -1496,25 +1913,284 @@ static int cli_finish_pair_handshake(
 ) {
     assert(opts != NULL && paths != NULL && cfg != NULL && store != NULL);
     assert(conn_fd >= 0 && qr_psk != NULL);
+    (void)cfg;
+
+    ScratchPairHandle *h = is_initiator
+        ? scratchpair_new_initiator(store->identity.priv_key, store->identity.pub_key, expected_pub, qr_psk)
+        : scratchpair_new_responder(store->identity.priv_key, store->identity.pub_key, qr_psk);
+    if (h == NULL) {
+        (void)fputs("scratch: failed to initialize QR pairing session\n", stderr);
+        return 1;
+    }
 
     const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
     cli_sas_ctx_t sas_ctx = { .use_color = color, .use_utf8 = cli_is_utf8_locale() };
     scratch_peer_record_t paired;
     memset(&paired, 0, sizeof(paired));
 
-    const bool ok = scratch_sync_net_pair_fd(
-        store, cfg->sync_device_name, conn_fd, is_initiator,
-        expected_pub, qr_psk, initial_ep,
-        cli_sas_confirm_prompt, &sas_ctx, &paired
-    );
+    bool ok = cli_pair_run_v2_handshake(h, conn_fd, is_initiator);
+    if (ok) {
+        uint8_t *sas_raw = NULL;
+        size_t sas_len = 0U;
+        if (scratchpair_sas_words(h, &sas_raw, &sas_len) == SCRATCHSYNC_OK
+            && sas_raw != NULL && sas_len < 128U) {
+            char sas_str[128];
+            memcpy(sas_str, sas_raw, sas_len);
+            sas_str[sas_len] = '\0';
+            scratchsync_free_bytes(sas_raw, sas_len);
+            char rid[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN] = "pending";
+            if (is_initiator && expected_pub != NULL) {
+                (void)scratchsync_peer_id(expected_pub, rid);
+            }
+            ok = cli_sas_confirm_prompt(sas_str, "New Paired Device", rid, &sas_ctx)
+                && cli_pair_confirm_and_save(
+                    h, conn_fd, is_initiator, store, "New Paired Device", initial_ep, &paired
+                );
+        } else {
+            scratchsync_free_bytes(sas_raw, sas_len);
+            ok = false;
+        }
+    }
+    scratchpair_free(h);
     cli_scrub_bytes(paired.session_psk, sizeof(paired.session_psk));
 
     if (!ok) {
         (void)fputs("scratch: pairing handshake failed or was rejected\n", stderr);
         return 1;
     }
-    cli_notify_daemon_reload(paths);
+    cli_notify_daemon_reload_peers(paths);
     (void)fprintf(stdout, "%sPaired with:%s %s (%s)\n",
+                  color ? ANSI_GREEN : "", color ? ANSI_RESET : "",
+                  paired.name, paired.peer_id);
+    (void)fflush(stdout);
+    return 0;
+}
+
+static ScratchPairHandle *cli_run_pake_exchange(
+    const scratch_peer_store_t *store,
+    int fd,
+    bool is_initiator,
+    const char *pin6
+) {
+    assert(store != NULL && pin6 != NULL);
+    assert(fd >= 0);
+
+    uint8_t local_msg[SCRATCHSYNC_PAKE_MSG_LEN];
+    uint8_t peer_msg[SCRATCHSYNC_PAKE_MSG_LEN];
+    uint8_t pake_psk[SCRATCHSYNC_KEY_LEN];
+    uint8_t prologue[SCRATCHSYNC_PAKE_PROLOGUE_LEN];
+    size_t got_len = 0U;
+    ScratchPakeHandle *pake = NULL;
+    bool ok = false;
+
+    if (is_initiator) {
+        pake = scratchpake_new_initiator(pin6, local_msg, sizeof(local_msg));
+        ok = (pake != NULL)
+            && cli_write_outer_frame(fd, local_msg, sizeof(local_msg), true)
+            && cli_read_outer_frame(fd, peer_msg, sizeof(peer_msg), &got_len, true)
+            && got_len == SCRATCHSYNC_PAKE_MSG_LEN
+            && peer_msg[0] == SCRATCHSYNC_PAKE_FRAME_TAG
+            && scratchpake_finish_initiator(
+                pake, peer_msg, got_len, pake_psk, prologue, sizeof(prologue)
+            ) == SCRATCHSYNC_OK;
+    } else {
+        ok = cli_read_outer_frame(fd, peer_msg, sizeof(peer_msg), &got_len, true)
+            && got_len == SCRATCHSYNC_PAKE_MSG_LEN
+            && peer_msg[0] == SCRATCHSYNC_PAKE_FRAME_TAG;
+        if (ok) {
+            pake = scratchpake_new_responder(pin6, peer_msg, got_len, local_msg, sizeof(local_msg));
+            ok = (pake != NULL)
+                && cli_write_outer_frame(fd, local_msg, sizeof(local_msg), true)
+                && scratchpake_finish_responder(
+                    pake, pake_psk, prologue, sizeof(prologue)
+                ) == SCRATCHSYNC_OK;
+        }
+    }
+    scratchpake_free(pake);
+
+    ScratchPairHandle *h = NULL;
+    if (ok) {
+        h = is_initiator
+            ? scratchpair_new_pake_initiator(store->identity.priv_key, pake_psk, prologue, sizeof(prologue))
+            : scratchpair_new_pake_responder(store->identity.priv_key, pake_psk, prologue, sizeof(prologue));
+    }
+    cli_scrub_bytes(pake_psk, sizeof(pake_psk));
+    cli_scrub_bytes(prologue, sizeof(prologue));
+    return h;
+}
+
+static void cli_host_first_sync(
+    int listen_fd,
+    scratch_peer_store_t *store,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg,
+    const char *peer_id
+) {
+    assert(listen_fd >= 0 && store != NULL);
+    assert(paths != NULL && cfg != NULL && peer_id != NULL);
+
+    struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
+    if (poll(&pfd, 1U, SCRATCH_CLI_FIRST_SYNC_WAIT_MS) <= 0
+        || (((unsigned int)pfd.revents & (unsigned int)POLLIN) == 0U)) {
+        return;
+    }
+    const int sync_fd = accept(listen_fd, NULL, NULL);
+    if (sync_fd < 0) {
+        return;
+    }
+    cli_set_socket_timeouts(sync_fd, SCRATCH_CLI_NET_TIMEOUT_SECS);
+    bool changed = false;
+    bool conflict = false;
+    if (scratch_sync_net_exchange_fd(
+            store, paths, cfg->editor_format_mode, sync_fd, false, peer_id,
+            &changed, &conflict, NULL, 0U) && changed) {
+        cli_notify_daemon_reload_disk(paths);
+    }
+    (void)conflict;
+    (void)close(sync_fd);
+}
+
+static void cli_print_pin_host_banner(
+    const scratch_cli_opts_t *opts,
+    const char pin[SCRATCHSYNC_PIN_BUF_LEN],
+    uint16_t port
+) {
+    assert(opts != NULL && pin != NULL);
+    assert(port > 0U);
+
+    char eps[512];
+    if (scratch_peer_store_detect_local_endpoints(port, eps, sizeof(eps)) == 0U) {
+        (void)snprintf(eps, sizeof(eps), "127.0.0.1:%u", (unsigned int)port);
+    }
+    const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
+    (void)fprintf(stdout, "%sPairing Code (valid %u s):%s %s%.3s %.3s%s\n",
+                  color ? ANSI_BOLD : "", SCRATCH_CLI_PAIR_TTL_SECS, color ? ANSI_RESET : "",
+                  color ? ANSI_CYAN : "", pin, pin + 3, color ? ANSI_RESET : "");
+    (void)fprintf(stdout, "%sListening on:%s %s\n",
+                  color ? ANSI_DIM : "", color ? ANSI_RESET : "", eps);
+    (void)fflush(stdout);
+}
+
+static int cli_cmd_pair_pin_host(
+    const scratch_cli_opts_t *opts,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg,
+    scratch_peer_store_t *store
+) {
+    assert(opts != NULL && paths != NULL && cfg != NULL && store != NULL);
+
+    char pin[SCRATCHSYNC_PIN_BUF_LEN];
+    if (scratchsync_generate_pin(pin, sizeof(pin)) != SCRATCHSYNC_OK) {
+        (void)fputs("scratch: RNG failure generating pairing PIN\n", stderr);
+        return 1;
+    }
+
+    uint16_t port = 0U;
+    const int listen_fd = cli_open_pair_listener(cfg->sync_listen_port, &port);
+    if (listen_fd < 0 || port == 0U) {
+        cli_scrub_bytes(pin, sizeof(pin));
+        (void)fputs("scratch: failed to bind pairing TCP listener\n", stderr);
+        return 1;
+    }
+
+    cli_print_pin_host_banner(opts, pin, port);
+    const uint64_t expires_unix = (uint64_t)time(NULL) + SCRATCH_CLI_PAIR_TTL_SECS;
+    const int conn_fd = cli_wait_for_pair_accept(listen_fd, opts, expires_unix);
+    if (conn_fd < 0) {
+        (void)close(listen_fd);
+        cli_scrub_bytes(pin, sizeof(pin));
+        (void)fputs("scratch: pairing timed out waiting for peer connection\n", stderr);
+        return 1;
+    }
+
+    cli_set_socket_timeouts(conn_fd, SCRATCH_CLI_NET_TIMEOUT_SECS);
+    char peer_ep[SCRATCH_PEER_ENDPOINT_MAX];
+    cli_format_peer_ip(conn_fd, cfg->sync_listen_port, peer_ep, sizeof(peer_ep));
+
+    ScratchPairHandle *h = cli_run_pake_exchange(store, conn_fd, false, pin);
+    cli_scrub_bytes(pin, sizeof(pin));
+    scratch_peer_record_t paired;
+    memset(&paired, 0, sizeof(paired));
+    const char *init_ep = (peer_ep[0] != '\0') ? peer_ep : NULL;
+    const bool ok = (h != NULL) && cli_pair_run_v2_handshake(h, conn_fd, false)
+        && cli_pair_confirm_and_save(h, conn_fd, false, store, "Paired Device", init_ep, &paired);
+    scratchpair_free(h);
+    (void)close(conn_fd);
+
+    if (!ok) {
+        (void)close(listen_fd);
+        cli_scrub_bytes(paired.session_psk, sizeof(paired.session_psk));
+        (void)fputs("scratch: PIN pairing failed (incorrect code or handshake error)\n", stderr);
+        return 1;
+    }
+    cli_notify_daemon_reload_peers(paths);
+    cli_host_first_sync(listen_fd, store, paths, cfg, paired.peer_id);
+    (void)close(listen_fd);
+    cli_scrub_bytes(paired.session_psk, sizeof(paired.session_psk));
+    const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
+    (void)fprintf(stdout, "%sPaired & synced with:%s %s (%s)\n",
+                  color ? ANSI_GREEN : "", color ? ANSI_RESET : "", paired.name, paired.peer_id);
+    (void)fflush(stdout);
+    return 0;
+}
+
+static int cli_cmd_pair_pin_connect(
+    const scratch_cli_opts_t *opts,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg,
+    scratch_peer_store_t *store
+) {
+    assert(opts != NULL && opts->peer_endpoint != NULL && opts->peer_id != NULL);
+    assert(paths != NULL && cfg != NULL && store != NULL);
+
+    char pin[SCRATCHSYNC_PIN_BUF_LEN];
+    if (!cli_normalize_pin6(opts->peer_id, pin)) {
+        (void)fputs("scratch: --pin code must be exactly 6 digits\n", stderr);
+        return 2;
+    }
+
+    const int conn_fd = cli_dial_endpoint(opts->peer_endpoint);
+    if (conn_fd < 0) {
+        cli_scrub_bytes(pin, sizeof(pin));
+        (void)fprintf(stderr, "scratch: could not connect to %s\n", opts->peer_endpoint);
+        return 1;
+    }
+
+    ScratchPairHandle *h = cli_run_pake_exchange(store, conn_fd, true, pin);
+    cli_scrub_bytes(pin, sizeof(pin));
+    scratch_peer_record_t paired;
+    memset(&paired, 0, sizeof(paired));
+    const bool ok = (h != NULL)
+        && cli_pair_run_v2_handshake(h, conn_fd, true)
+        && cli_pair_confirm_and_save(
+            h, conn_fd, true, store, "Paired Device", opts->peer_endpoint, &paired
+        );
+    scratchpair_free(h);
+    (void)close(conn_fd);
+
+    if (!ok) {
+        cli_scrub_bytes(paired.session_psk, sizeof(paired.session_psk));
+        (void)fputs("scratch: PIN pairing failed (incorrect code or handshake error)\n", stderr);
+        return 1;
+    }
+
+    cli_notify_daemon_reload_peers(paths);
+    const int sync_fd = cli_dial_endpoint(opts->peer_endpoint);
+    if (sync_fd >= 0) {
+        bool changed = false;
+        bool conflict = false;
+        if (scratch_sync_net_exchange_fd(
+                store, paths, cfg->editor_format_mode, sync_fd, true, paired.peer_id,
+                &changed, &conflict, NULL, 0U) && changed) {
+            cli_notify_daemon_reload_disk(paths);
+        }
+        (void)conflict;
+        (void)close(sync_fd);
+    }
+    cli_scrub_bytes(paired.session_psk, sizeof(paired.session_psk));
+
+    const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
+    (void)fprintf(stdout, "%sPaired & synced with:%s %s (%s)\n",
                   color ? ANSI_GREEN : "", color ? ANSI_RESET : "",
                   paired.name, paired.peer_id);
     (void)fflush(stdout);
@@ -1536,10 +2212,10 @@ static int cli_cmd_pair_responder(
     }
 
     uint16_t port = 0U;
-    const int listen_fd = cli_open_ephemeral_listener(&port);
+    const int listen_fd = cli_open_pair_listener(cfg->sync_listen_port, &port);
     if (listen_fd < 0 || port == 0U) {
         cli_scrub_bytes(qr_psk, sizeof(qr_psk));
-        (void)fputs("scratch: failed to bind ephemeral pairing TCP listener\n", stderr);
+        (void)fputs("scratch: failed to bind pairing TCP listener\n", stderr);
         return 1;
     }
 
@@ -1630,8 +2306,17 @@ static int cli_cmd_pair_initiator(
         return 1;
     }
 
+    /* Persist the dialed endpoint only when it has a valid non-zero port. */
+    char used_host[SCRATCH_PEER_ENDPOINT_MAX];
+    char used_port[8];
+    const char *saved_ep = (used_ep != NULL &&
+                            cli_split_endpoint(used_ep, used_host, sizeof(used_host),
+                                               used_port, sizeof(used_port)))
+        ? used_ep
+        : NULL;
+
     const int rc = cli_finish_pair_handshake(
-        opts, paths, cfg, store, conn_fd, true, expected_pub, qr_psk, used_ep
+        opts, paths, cfg, store, conn_fd, true, expected_pub, qr_psk, saved_ep
     );
     (void)close(conn_fd);
     cli_scrub_bytes(qr_psk, sizeof(qr_psk));
@@ -1648,6 +2333,7 @@ static int cli_cmd_pair(
     assert(paths != NULL);
     assert(cfg != NULL);
 
+    cli_ignore_sigpipe();
     scratch_peer_store_t *store = (scratch_peer_store_t *)calloc(1U, sizeof(*store));
     if (store == NULL) {
         (void)fputs("scratch: out of memory\n", stderr);
@@ -1660,9 +2346,16 @@ static int cli_cmd_pair(
         return 1;
     }
 
-    const int rc = (opts->arg_text != NULL)
-        ? cli_cmd_pair_initiator(opts, paths, cfg, store)
-        : cli_cmd_pair_responder(opts, paths, cfg, store);
+    int rc = 1;
+    if (opts->peer_endpoint != NULL) {
+        rc = cli_cmd_pair_pin_connect(opts, paths, cfg, store);
+    } else if (opts->peer_id != NULL) {
+        rc = cli_cmd_pair_pin_host(opts, paths, cfg, store);
+    } else if (opts->arg_text != NULL) {
+        rc = cli_cmd_pair_initiator(opts, paths, cfg, store);
+    } else {
+        rc = cli_cmd_pair_responder(opts, paths, cfg, store);
+    }
 
     scratch_peer_store_zeroize(store);
     free(store);
@@ -1680,6 +2373,7 @@ static int cli_cmd_sync(
     assert(paths != NULL);
     assert(cfg != NULL);
 
+    cli_ignore_sigpipe();
     const bool color = scratch_cli_use_color(opts->color_mode, STDOUT_FILENO);
     scratch_ipc_response_t resp;
     memset(&resp, 0, sizeof(resp));
@@ -2023,7 +2717,7 @@ static int cli_cmd_peers_mutate(
             (void)fprintf(stderr, "scratch: peer not found or failed to remove: %s\n", opts->peer_id);
             return 1;
         }
-        cli_notify_daemon_reload(paths);
+        cli_notify_daemon_reload_peers(paths);
         if (opts->json_output) {
             (void)fputs("{\"ok\":true,\"removed\":", stdout);
             cli_fprint_json_str(stdout, opts->peer_id);
@@ -2041,7 +2735,7 @@ static int cli_cmd_peers_mutate(
                       opts->peer_endpoint, opts->peer_id);
         return 1;
     }
-    cli_notify_daemon_reload(paths);
+    cli_notify_daemon_reload_peers(paths);
     if (opts->json_output) {
         (void)fputs("{\"ok\":true,\"peer_id\":", stdout);
         cli_fprint_json_str(stdout, opts->peer_id);
@@ -2062,6 +2756,7 @@ static int cli_cmd_peers(
     assert(opts != NULL);
     assert(paths != NULL);
 
+    cli_ignore_sigpipe();
     scratch_peer_store_t *store = (scratch_peer_store_t *)calloc(1U, sizeof(*store));
     if (store == NULL) {
         (void)fputs("scratch: out of memory\n", stderr);

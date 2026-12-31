@@ -156,11 +156,27 @@ bool scratch_emacs_build_elisp(const char *buffer_path, char *out, size_t out_ca
     return true;
 }
 
+extern int close_range(unsigned int first, unsigned int last, unsigned int flags);
+
+static void close_inherited_fds_from(unsigned int first_fd) {
+    assert(first_fd >= 3U);
+    assert(SCRATCH_EMACS_MAX_PATH_ENTRIES > 0U);
+
+    if (close_range(first_fd, ~0U, 0U) == 0) {
+        return;
+    }
+    const long open_max = sysconf(_SC_OPEN_MAX);
+    const long limit = (open_max > (long)first_fd && open_max <= 4096L) ? open_max : 4096L;
+    for (int fd = (int)first_fd; fd < (int)limit; ++fd) {
+        (void)close(fd);
+    }
+}
+
 static void exec_emacsclient_child(char *const argv[]) {
     assert(argv != NULL);
     assert(argv[0] != NULL);
 
-    const int devnull = open("/dev/null", O_RDWR);
+    const int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (devnull >= 0) {
         (void)dup2(devnull, STDIN_FILENO);
         (void)dup2(devnull, STDOUT_FILENO);
@@ -169,6 +185,7 @@ static void exec_emacsclient_child(char *const argv[]) {
             (void)close(devnull);
         }
     }
+    close_inherited_fds_from(3U);
     (void)execvp("emacsclient", argv);
     _exit((errno == ENOENT || errno == EACCES) ? 127 : 126);
 }

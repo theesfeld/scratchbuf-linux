@@ -60,6 +60,7 @@ struct scratch_ipc_server {
     GSource *listen_source;
     GSource *reap_source;
     guint reap_source_id;
+    bool in_reap_timer;
     ipc_client_slot_t slots[SCRATCH_IPC_MAX_CLIENTS];
     uint64_t rejected_count;
 };
@@ -158,6 +159,7 @@ size_t scratch_ipc_max_request_payload(scratch_ipc_op_t op) {
         case IPC_OP_QUIT:
         case IPC_OP_RELOAD_DISK:
         case IPC_OP_PAIR_START:
+        case IPC_OP_RELOAD_PEERS:
             return SCRATCH_IPC_MAX_CONTROL_PAYLOAD;
         default:
             return 0U;
@@ -183,6 +185,8 @@ scratch_ipc_status_t scratch_ipc_verify_peer_uid(int fd, uid_t expected_uid) {
     return (cred.uid == expected_uid) ? SCRATCH_IPC_OK : SCRATCH_IPC_ERR_AUTH;
 }
 
+static void server_stop_reap_timer_if_idle(scratch_ipc_server_t *server);
+
 static void slot_close(ipc_client_slot_t *slot) {
     assert(slot != NULL);
     assert(slot->owner != NULL || slot->fd == -1);
@@ -207,6 +211,10 @@ static void slot_close(ipc_client_slot_t *slot) {
     slot->resp_sent = 0U;
     slot->writing = false;
     slot->deadline_ms = 0U;
+
+    if (slot->owner != NULL && !slot->owner->in_reap_timer) {
+        server_stop_reap_timer_if_idle(slot->owner);
+    }
 }
 
 static bool slot_queue_response(
@@ -453,13 +461,63 @@ static void server_attach_slot_glib(scratch_ipc_server_t *server, ipc_client_slo
     }
 }
 
+static gboolean on_ipc_reap_timer(gpointer user_data);
+
+static bool server_has_active_clients(const scratch_ipc_server_t *server) {
+    assert(server != NULL);
+    _Static_assert(SCRATCH_IPC_MAX_CLIENTS == 8U, "max clients must be 8");
+    for (size_t i = 0U; i < SCRATCH_IPC_MAX_CLIENTS; ++i) {
+        if (server->slots[i].fd >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void server_ensure_reap_timer(scratch_ipc_server_t *server) {
+    assert(server != NULL);
+    assert(SCRATCH_IPC_MAX_CLIENTS == 8U);
+
+    if (server->listen_source == NULL || server->reap_source != NULL || server->reap_source_id != 0U) {
+        return;
+    }
+    if (server->glib_ctx == NULL) {
+        server->reap_source_id = g_timeout_add_seconds(1U, on_ipc_reap_timer, server);
+    } else {
+        GSource *tsrc = g_timeout_source_new_seconds(1U);
+        if (tsrc != NULL) {
+            g_source_set_callback(tsrc, on_ipc_reap_timer, server, NULL);
+            server->reap_source_id = g_source_attach(tsrc, server->glib_ctx);
+            server->reap_source = tsrc;
+        }
+    }
+}
+
+static void server_stop_reap_timer_if_idle(scratch_ipc_server_t *server) {
+    assert(server != NULL);
+    assert(SCRATCH_IPC_MAX_CLIENTS == 8U);
+
+    if (server_has_active_clients(server)) {
+        return;
+    }
+    if (server->reap_source != NULL) {
+        g_source_destroy(server->reap_source);
+        g_source_unref(server->reap_source);
+        server->reap_source = NULL;
+        server->reap_source_id = 0U;
+    } else if (server->reap_source_id != 0U) {
+        (void)g_source_remove(server->reap_source_id);
+        server->reap_source_id = 0U;
+    }
+}
+
 static void server_accept_pending(scratch_ipc_server_t *server) {
     assert(server != NULL);
     assert(server->listen_fd >= 0);
 
     const uid_t my_uid = geteuid();
     for (size_t iter = 0U; iter < SCRATCH_IPC_MAX_ACCEPT_BURST; ++iter) {
-        const int cfd = accept(server->listen_fd, NULL, NULL);
+        const int cfd = accept4(server->listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR) {
                 continue;
@@ -467,11 +525,6 @@ static void server_accept_pending(scratch_ipc_server_t *server) {
             break;
         }
 
-        const int flags = fcntl(cfd, F_GETFL, 0);
-        if (flags >= 0) {
-            (void)fcntl(cfd, F_SETFL, (int)((unsigned int)flags | (unsigned int)O_NONBLOCK));
-        }
-        (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
         apply_socket_timeouts(cfd);
 
         if (scratch_ipc_verify_peer_uid(cfd, my_uid) != SCRATCH_IPC_OK) {
@@ -497,6 +550,7 @@ static void server_accept_pending(scratch_ipc_server_t *server) {
         free_slot->owner = server;
         free_slot->deadline_ms = monotonic_now_ms() + ((uint64_t)SCRATCH_IPC_TIMEOUT_SECS * 1000U);
         server_attach_slot_glib(server, free_slot);
+        server_ensure_reap_timer(server);
     }
 }
 
@@ -519,11 +573,22 @@ static gboolean on_ipc_reap_timer(gpointer user_data) {
     _Static_assert(SCRATCH_IPC_MAX_CLIENTS == 8U, "max clients must be 8");
 
     const uint64_t now_ms = monotonic_now_ms();
+    server->in_reap_timer = true;
     for (size_t i = 0U; i < SCRATCH_IPC_MAX_CLIENTS; ++i) {
         ipc_client_slot_t *slot = &server->slots[i];
         if (slot->fd >= 0 && slot->deadline_ms > 0U && now_ms > slot->deadline_ms) {
             slot_close(slot);
         }
+    }
+    server->in_reap_timer = false;
+
+    if (!server_has_active_clients(server)) {
+        if (server->reap_source != NULL) {
+            g_source_unref(server->reap_source);
+            server->reap_source = NULL;
+        }
+        server->reap_source_id = 0U;
+        return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
 }
@@ -554,6 +619,28 @@ static scratch_ipc_status_t verify_parent_dir_0700(const char *sock_path) {
     return SCRATCH_IPC_OK;
 }
 
+static scratch_ipc_status_t probe_existing_socket(const char *sock_path, const struct sockaddr_un *addr) {
+    assert(sock_path != NULL);
+    assert(addr != NULL);
+
+    const int pfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (pfd < 0) {
+        return SCRATCH_IPC_ERR_IO;
+    }
+    const int rc = connect(pfd, (const struct sockaddr *)addr, (socklen_t)sizeof(*addr));
+    const int err = (rc != 0) ? errno : 0;
+    (void)close(pfd);
+
+    if (rc == 0 || err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK) {
+        return SCRATCH_IPC_ERR_BUSY;
+    }
+    if (err == ECONNREFUSED || err == ENOENT) {
+        (void)unlink(sock_path);
+        return SCRATCH_IPC_OK;
+    }
+    return SCRATCH_IPC_ERR_IO;
+}
+
 static scratch_ipc_status_t bind_unix_listener(const char *sock_path, int *out_fd) {
     assert(sock_path != NULL);
     assert(out_fd != NULL);
@@ -570,12 +657,18 @@ static scratch_ipc_status_t bind_unix_listener(const char *sock_path, int *out_f
         return dst;
     }
 
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, sock_path, path_len + 1U);
+
     struct stat st;
     if (lstat(sock_path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) {
             return SCRATCH_IPC_ERR_IO;
         }
-        (void)unlink(sock_path);
+        const scratch_ipc_status_t pst = probe_existing_socket(sock_path, &addr);
+        if (pst != SCRATCH_IPC_OK) {
+            return pst;
+        }
     }
 
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -583,11 +676,10 @@ static scratch_ipc_status_t bind_unix_listener(const char *sock_path, int *out_f
         return SCRATCH_IPC_ERR_IO;
     }
 
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, sock_path, path_len + 1U);
     if (bind(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        const int bind_err = errno;
         (void)close(fd);
-        return SCRATCH_IPC_ERR_IO;
+        return (bind_err == EADDRINUSE) ? SCRATCH_IPC_ERR_BUSY : SCRATCH_IPC_ERR_IO;
     }
     if (chmod(sock_path, 0600U) != 0 || listen(fd, (int)SCRATCH_IPC_MAX_CLIENTS) != 0) {
         (void)close(fd);
@@ -662,15 +754,8 @@ scratch_ipc_status_t scratch_ipc_server_attach_glib(
     (void)g_source_attach(src, ctx);
     server->listen_source = src;
 
-    if (ctx == NULL) {
-        server->reap_source_id = g_timeout_add_seconds(1U, on_ipc_reap_timer, server);
-    } else {
-        GSource *tsrc = g_timeout_source_new_seconds(1U);
-        if (tsrc != NULL) {
-            g_source_set_callback(tsrc, on_ipc_reap_timer, server, NULL);
-            server->reap_source_id = g_source_attach(tsrc, ctx);
-            server->reap_source = tsrc;
-        }
+    if (server_has_active_clients(server)) {
+        server_ensure_reap_timer(server);
     }
     return SCRATCH_IPC_OK;
 }

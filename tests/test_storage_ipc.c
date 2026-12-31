@@ -218,6 +218,12 @@ static void ipc_test_handler(
             memcpy(resp->payload, ctx->buffer, ctx->buffer_len);
             resp->payload_len = ctx->buffer_len;
         }
+    } else if (op == IPC_OP_RELOAD_PEERS) {
+        resp->payload = (uint8_t *)malloc(9U);
+        if (resp->payload != NULL) {
+            memcpy(resp->payload, "reloaded", 9U);
+            resp->payload_len = 8U;
+        }
     }
 }
 
@@ -262,11 +268,29 @@ static void send_raw_oversize_control_frame(const char *sock_path) {
     (void)close(fd);
 }
 
+static void test_ipc_stale_socket_recovery(const char *sock_path, ipc_test_ctx_t *ctx) {
+    assert(sock_path != NULL && ctx != NULL);
+    const int stale_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(stale_fd >= 0);
+    struct sockaddr_un saddr;
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sun_family = AF_UNIX;
+    const size_t splen = strnlen(sock_path, sizeof(saddr.sun_path));
+    CHECK(splen > 0U && splen < sizeof(saddr.sun_path));
+    memcpy(saddr.sun_path, sock_path, splen + 1U);
+    CHECK(bind(stale_fd, (const struct sockaddr *)&saddr, (socklen_t)sizeof(saddr)) == 0);
+    (void)close(stale_fd);
+
+    scratch_ipc_server_t *recovered = NULL;
+    CHECK(scratch_ipc_server_start(sock_path, ipc_test_handler, ctx, &recovered) == SCRATCH_IPC_OK);
+    CHECK(recovered != NULL);
+    scratch_ipc_server_stop(recovered);
+}
+
 static void test_ipc_roundtrip_peercred_and_limits(const scratch_xdg_paths_t *paths) {
     assert(paths != NULL);
     assert(paths->control_sock[0] == '/');
 
-    /* Direct SO_PEERCRED UID verification on a connected socketpair. */
     int sv[2] = { -1, -1 };
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     CHECK(scratch_ipc_verify_peer_uid(sv[0], geteuid()) == SCRATCH_IPC_OK);
@@ -298,12 +322,18 @@ static void test_ipc_roundtrip_peercred_and_limits(const scratch_xdg_paths_t *pa
     scratch_ipc_response_free(&resp);
     CHECK(scratch_ipc_send(paths->control_sock, IPC_OP_PREPEND, 0U, (const uint8_t *)"hello ", 6U, &resp) == SCRATCH_IPC_OK);
     scratch_ipc_response_free(&resp);
-
     CHECK(scratch_ipc_send(paths->control_sock, IPC_OP_GET_BUFFER, 0U, NULL, 0U, &resp) == SCRATCH_IPC_OK);
     CHECK(resp.payload_len == 11U && strcmp((const char *)resp.payload, "hello world") == 0);
     scratch_ipc_response_free(&resp);
 
-    /* Client-side oversize check + server-side raw oversize frame rejection. */
+    scratch_ipc_server_t *dup_srv = NULL;
+    CHECK(scratch_ipc_server_start(paths->control_sock, ipc_test_handler, &ctx, &dup_srv) == SCRATCH_IPC_ERR_BUSY);
+    CHECK(dup_srv == NULL);
+
+    CHECK(scratch_ipc_send(paths->control_sock, SCRATCH_IPC_OP_RELOAD_PEERS, 0U, NULL, 0U, &resp) == SCRATCH_IPC_OK);
+    CHECK(resp.flags == SCRATCH_IPC_FLAG_OK && resp.payload_len == 8U && strcmp((const char *)resp.payload, "reloaded") == 0);
+    scratch_ipc_response_free(&resp);
+
     uint8_t big_ctrl[5000];
     memset(big_ctrl, 'x', sizeof(big_ctrl));
     CHECK(scratch_ipc_send(paths->control_sock, IPC_OP_TOGGLE, 0U, big_ctrl, sizeof(big_ctrl), &resp)
@@ -314,6 +344,7 @@ static void test_ipc_roundtrip_peercred_and_limits(const scratch_xdg_paths_t *pa
     CHECK(pthread_join(thr, NULL) == 0);
     CHECK(scratch_ipc_server_rejected_count(ctx.server) >= 1U);
     scratch_ipc_server_stop(ctx.server);
+    test_ipc_stale_socket_recovery(paths->control_sock, &ctx);
 }
 
 static void test_ipc_perm_fail_closed_and_glib_reaper(const char *root, const scratch_xdg_paths_t *paths) {
@@ -377,6 +408,29 @@ static void test_ipc_perm_fail_closed_and_glib_reaper(const char *root, const sc
     g_main_context_unref(gctx);
 }
 
+static void test_occur_utf8_truncation(void) {
+    _Static_assert(SCRATCH_OCCUR_PREVIEW_MAX == 256U, "preview max 256");
+    char utf8_line[320];
+    memset(utf8_line, 'a', 253U);
+    utf8_line[0] = 'K';
+    utf8_line[1] = 'E';
+    utf8_line[2] = 'Y';
+    utf8_line[253] = (char)0xF0U;
+    utf8_line[254] = (char)0x9FU;
+    utf8_line[255] = (char)0x9AU;
+    utf8_line[256] = (char)0x80U;
+    utf8_line[257] = 'z';
+    utf8_line[258] = '\n';
+    utf8_line[259] = '\0';
+
+    scratch_occur_match_t matches[2];
+    size_t match_count = 0U;
+    CHECK(scratch_core_occur_filter(utf8_line, 259U, "key", matches, 1U, &match_count) == SCRATCH_CORE_OK);
+    CHECK(match_count == 1U);
+    CHECK(strlen(matches[0].preview) == 253U);
+    CHECK(g_utf8_validate(matches[0].preview, -1, NULL));
+}
+
 static void test_core_bridge_analysis_and_helpers(void) {
     static const char md_doc[] =
         "# Sprint Plan\n"
@@ -414,8 +468,8 @@ static void test_core_bridge_analysis_and_helpers(void) {
     size_t match_count = 0U;
     CHECK(scratch_core_occur_filter(md_doc, strlen(md_doc), "ship", matches, 8U, &match_count) == SCRATCH_CORE_OK);
     CHECK(match_count == 2U && matches[0].line_number == 2U && matches[1].line_number == 3U);
+    test_occur_utf8_truncation();
 
-    /* Corrupted / truncated SBW1 wire buffers must fail cleanly without OOB reads. */
     uint8_t bad_wire[68];
     memset(bad_wire, 0xFF, sizeof(bad_wire));
     scratch_analysis_t bad;
@@ -449,6 +503,53 @@ static void test_desktop_helpers_headless(void) {
     scratch_window_platform_cleanup(&plat);
 }
 
+typedef struct {
+    const scratch_xdg_paths_t *paths;
+    size_t tid;
+} archive_race_arg_t;
+
+static void *archive_race_worker(void *arg) {
+    assert(arg != NULL);
+    const archive_race_arg_t *ra = (const archive_race_arg_t *)arg;
+    assert(ra->paths != NULL);
+    for (size_t i = 0U; i < 4U; ++i) {
+        char body[64];
+        const int n = snprintf(body, sizeof(body), "worker-%zu-snap-%zu\n", ra->tid, i);
+        CHECK(n > 0);
+        CHECK(scratch_storage_archive_snapshot(
+            ra->paths, "race", body, (size_t)n, NULL, 0U
+        ) == SCRATCH_STORAGE_OK);
+    }
+    return NULL;
+}
+
+static void test_storage_concurrent_archives(const char *root) {
+    assert(root != NULL);
+    _Static_assert(SCRATCH_MAX_ARCHIVES == 64U, "max archives 64");
+
+    char sub[SCRATCH_PATH_MAX];
+    CHECK(snprintf(sub, sizeof(sub), "%s/race_home", root) > 0);
+    CHECK(mkdir(sub, 0700U) == 0);
+    scratch_xdg_paths_t rpaths;
+    make_test_paths(sub, &rpaths);
+
+    pthread_t th[4];
+    archive_race_arg_t args[4];
+    for (size_t i = 0U; i < 4U; ++i) {
+        args[i].paths = &rpaths;
+        args[i].tid = i;
+        CHECK(pthread_create(&th[i], NULL, archive_race_worker, &args[i]) == 0);
+    }
+    for (size_t i = 0U; i < 4U; ++i) {
+        CHECK(pthread_join(th[i], NULL) == 0);
+    }
+
+    scratch_archive_entry_t entries[32];
+    size_t count = 0U;
+    CHECK(scratch_storage_list_archives(&rpaths, entries, 32U, &count) == SCRATCH_STORAGE_OK);
+    CHECK(count == 16U);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/scratchbuf-stage2b-XXXXXX";
     char *root = mkdtemp(tmpl);
@@ -462,6 +563,7 @@ int main(void) {
     test_storage_buffer_and_window_state(&paths);
     test_storage_append_prepend_divider(&paths);
     test_storage_archives_and_pruning(&paths);
+    test_storage_concurrent_archives(root);
     test_ipc_roundtrip_peercred_and_limits(&paths);
     test_ipc_perm_fail_closed_and_glib_reaper(root, &paths);
     test_core_bridge_analysis_and_helpers();

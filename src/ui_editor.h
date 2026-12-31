@@ -27,11 +27,7 @@ extern "C" {
 typedef struct scratch_editor scratch_editor_t;
 
 /** Callback invoked when the user modifies the scratch buffer text. */
-typedef void (*scratch_editor_changed_fn)(
-    const char *text,
-    size_t len,
-    void *user_data
-);
+typedef void (*scratch_editor_changed_fn)(void *user_data);
 
 /**
  * Create a new `*scratch*` editor widget bound to `cfg` and `palette`.

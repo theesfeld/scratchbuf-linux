@@ -80,8 +80,12 @@ typedef struct {
     scratch_peer_record_t peers[SCRATCHSYNC_MAX_PEERS];
     size_t peer_count;
     char local_vv_json[SCRATCH_VV_JSON_MAX];
+    char local_hlc[SCRATCHSYNC_HLC_BUF_LEN];
+    char last_known_disk_sha[65];
+    uint64_t last_known_vv_counter;
     char base_store_dir[SCRATCH_PATH_MAX];
     char vv_file[SCRATCH_PATH_MAX];
+    char state_file[SCRATCH_PATH_MAX];
 } scratch_peer_store_t;
 
 /**
@@ -142,6 +146,60 @@ scratch_peer_status_t scratch_peer_store_add_endpoint(
  * and persist `sync_vv.json`.
  */
 scratch_peer_status_t scratch_peer_store_bump_local_vv(scratch_peer_store_t *store);
+
+/**
+ * Increment this device's monotonic counter inside `store->local_vv_json`
+ * in memory without performing disk I/O (caller persists later via
+ * `scratch_peer_store_save_vv()`).
+ */
+scratch_peer_status_t scratch_peer_store_bump_local_vv_mem(scratch_peer_store_t *store);
+
+/**
+ * Atomically persist `store->local_vv_json` to `sync_vv.json` (`0600`)
+ * and SMR-2 HLC/disk state to `sync_state.json` (`0600`).
+ */
+scratch_peer_status_t scratch_peer_store_save_vv(const scratch_peer_store_t *store);
+
+/**
+ * Advance `store->local_hlc` monotonically in memory using `scratchsync_hlc_tick()`.
+ */
+scratch_peer_status_t scratch_peer_store_tick_hlc_mem(scratch_peer_store_t *store);
+
+/**
+ * Absorb a remote peer's canonical 54-char HLC into `store->local_hlc`
+ * (`local_hlc = max(local_hlc, remote_hlc)`). Ignores empty/invalid legacy values.
+ */
+scratch_peer_status_t scratch_peer_store_absorb_hlc_mem(
+    scratch_peer_store_t *store,
+    const char *remote_hlc
+);
+
+/**
+ * Atomically persist `store->local_hlc`, `store->last_known_disk_sha`, and
+ * `store->last_known_vv_counter` to `sync_state.json` (`0600`).
+ */
+scratch_peer_status_t scratch_peer_store_save_state(const scratch_peer_store_t *store);
+
+/**
+ * Return the local device's current counter inside `store->local_vv_json` (`0` if absent).
+ */
+uint64_t scratch_peer_store_local_vv_counter(const scratch_peer_store_t *store);
+
+/**
+ * Load the pinned 64-hex SHA-256 base hash for `peer_id` from `base_store/peer_<id>.ref`
+ * (and verify `<sha>.txt` exists). Writes `""` if none exists.
+ */
+scratch_peer_status_t scratch_peer_store_load_peer_base_sha(
+    const scratch_peer_store_t *store,
+    const char *peer_id,
+    char out_sha[65]
+);
+
+/**
+ * Reload `peers.json` (and merge `sync_vv.json` if updated on disk) into an
+ * already-loaded `store` without disturbing `store->identity`.
+ */
+scratch_peer_status_t scratch_peer_store_reload_peers(scratch_peer_store_t *store);
 
 /**
  * Replace `store->local_vv_json` with a validated merged version vector JSON

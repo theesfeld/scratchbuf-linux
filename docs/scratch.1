@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: LicenseRef-MITNC-1.0
 .\" Copyright (c) 2026 TJ Theesfeld <william@theesfeld.net>
-.TH SCRATCH 1 "2026-12-30" "scratchbuf 1.1.1" "User Commands"
+.TH SCRATCH 1 "2026-12-31" "scratchbuf 1.2.0" "User Commands"
 .SH NAME
 scratch \- persistent Emacs *scratch* buffer, Unix pipeline, and P2P sync for Linux
 .SH SYNOPSIS
@@ -76,9 +76,20 @@ Honors
 .BR SCRATCHBUF_EMACS_SOCKET_NAME )
 when targeting a named Emacs server socket.
 .TP
-.BR pair " [" \fIURI\fR ]
-Run an interactive zero-server Noise_XXpsk3 pairing ceremony with 6-word SAS confirmation.
-Without
+.BR pair " [" \-\-pin " | " \-\-connect " " \fIHOST:PORT\fR " " \-\-pin " " \fI6DIGITS\fR " | " \fIURI\fR ]
+Run an interactive zero-server post-quantum pairing ceremony (RFC 9382 SPAKE2 or
+Noise_XXpsk3 with mandatory FIPS 203 ML-KEM-1024 key exchange).
+With
+.BR \-\-pin
+(host mode), generates a one-time 6-digit pairing code (120 s TTL), listens on TCP,
+completes SPAKE2 + ML-KEM-1024 + auto-confirm, saves the peer, and performs an immediate first sync.
+With
+.BI \-\-connect " HOST:PORT " \-\-pin " 6DIGITS"
+(initiator mode), dials
+.I HOST:PORT
+directly using the 6-digit code shown on the remote device, completes SPAKE2 + ML-KEM-1024 +
+auto-confirm, saves the peer, notifies any running daemon, and triggers an immediate sync.
+Without flags or
 .IR URI ,
 binds an ephemeral listener and displays a scannable terminal QR code and pairing URI (120 s TTL).
 With a
@@ -217,6 +228,23 @@ is non-empty.
 Disable terminal countdown animations (such as during
 .BR "scratch pair" )
 and disable GUI surface and revealer animations.
+.TP
+.BR \-\-pin " [" \fI6DIGITS\fR ]
+Enable zero-QR 6-digit PIN pairing for
+.BR "scratch pair" .
+Omit
+.I 6DIGITS
+to act as the pairing host and display a generated code; provide
+.I 6DIGITS
+together with
+.B \-\-connect
+to dial a remote pairing host.
+.TP
+.BR \-\-connect " " \fIHOST:PORT\fR
+Connect directly to a remote pairing host (LAN, Tailscale, WireGuard, or IPv6
+.IR [addr]:port )
+during
+.BR "scratch pair \-\-pin" .
 .TP
 .B \-\-ascii
 Render an ASCII-only QR code during
@@ -388,10 +416,12 @@ scratch emacs-inject
 .EE
 .RE
 .PP
-Pair with an iOS or Linux peer over terminal QR, inspect status, and sync:
+Pair with an iOS or Linux peer over 6-digit PIN or terminal QR, inspect status, and sync:
 .PP
 .RS
 .EX
+scratch pair --pin
+scratch pair --connect 192.168.1.42:41820 --pin 482917
 scratch pair
 scratch pair --ascii "scratchsync://pair/v1?..."
 scratch peers --add-endpoint <peer_id> 100.64.0.12:47291

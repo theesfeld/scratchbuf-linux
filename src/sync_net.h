@@ -33,18 +33,40 @@ typedef enum {
     SCRATCH_SYNC_STATE_ERROR = 5
 } scratch_sync_state_t;
 
+/** Maximum nearby unpaired LAN peers returned by `scratch_sync_net_list_nearby_peers()`. */
+#define SCRATCH_NEARBY_MAX_PEERS 16U
+
+/** Single nearby unpaired LAN peer discovered via Avahi or built-in RFC 6762 mDNS. */
+typedef struct {
+    uint16_t port;
+    bool ready_to_pair;
+    char peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char name[SCRATCH_PEER_NAME_MAX];
+    char host[SCRATCH_PEER_ENDPOINT_MAX];
+} scratch_nearby_peer_t;
+
 /** Snapshot of current sync engine status for GUI and CLI `scratch status`. */
 typedef struct {
     scratch_sync_state_t state;
     bool enabled;
     bool mdns_active;
+    bool mdns_fallback_active;
     bool ble_active;
+    bool pairing_pin_active;
+    bool pairing_succeeded;
     uint16_t listen_port;
     size_t peer_count;
     uint64_t last_sync_unix;
     char local_peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char pairing_pin[SCRATCHSYNC_PIN_BUF_LEN];
+    char pairing_stage[64];
+    char last_paired_peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
+    char last_paired_peer_name[SCRATCH_PEER_NAME_MAX];
     char last_error[128];
 } scratch_sync_status_info_t;
+
+/** Alias for `scratch_sync_status_info_t`. */
+typedef scratch_sync_status_info_t scratch_sync_status_t;
 
 /** Snapshot of an in-progress QR pairing session (responder or initiator). */
 typedef struct {
@@ -170,6 +192,50 @@ size_t scratch_sync_net_list_peers(
     size_t max_peers
 );
 
+/**
+ * List nearby unpaired LAN peers discovered via Avahi or built-in RFC 6762 mDNS,
+ * sorted with `ready_to_pair == true` (`pair=1`) first. Also triggers a lightweight
+ * mDNS PTR browse query when fallback mDNS is active.
+ */
+size_t scratch_sync_net_list_nearby_peers(
+    scratch_sync_net_t *net,
+    scratch_nearby_peer_t *out_peers,
+    size_t max_peers
+);
+
+/**
+ * Start a Zero-QR RFC 9382 SPAKE2 6-digit PIN pairing host session (120s TTL),
+ * publish `pair=1` in mDNS TXT records, and optionally write the generated 6-digit
+ * PIN and expiration Unix timestamp to `out_pin` and `out_expires_unix`.
+ */
+bool scratch_sync_net_start_pin_pair(
+    scratch_sync_net_t *net,
+    char out_pin[SCRATCHSYNC_PIN_BUF_LEN],
+    uint64_t *out_expires_unix
+);
+
+/**
+ * Dial a nearby host (`host:port`) and execute Zero-QR RFC 9382 SPAKE2 6-digit PIN
+ * + `Noise_XXpsk3` + `FIPS 203 ML-KEM-1024` pairing followed by an automatic first sync.
+ */
+bool scratch_sync_net_pair_with_pin(
+    scratch_sync_net_t *net,
+    const char *host,
+    uint16_t port,
+    const char *pin6
+);
+
+/**
+ * Compute symmetric, order-independent 6-word identity safety words between this
+ * device and a paired peer (`peer_id`) for post-pairing verification.
+ */
+bool scratch_sync_net_peer_safety_words(
+    scratch_sync_net_t *net,
+    const char *peer_id,
+    char *out_buf,
+    size_t out_cap
+);
+
 /** Remove a paired peer by ID and persist changes. */
 bool scratch_sync_net_unpair_peer(scratch_sync_net_t *net, const char *peer_id);
 
@@ -179,6 +245,13 @@ bool scratch_sync_net_add_peer_endpoint(
     const char *peer_id,
     const char *endpoint
 );
+
+/**
+ * Reload `peers.json` (and merge `sync_vv.json` if updated on disk) into the
+ * live engine without dropping active connections or local identity, and wake
+ * the background worker thread.
+ */
+bool scratch_sync_net_reload_peers(scratch_sync_net_t *net);
 
 /**
  * Execute a direct synchronous encrypted sync exchange over an already-connected

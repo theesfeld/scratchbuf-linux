@@ -16,6 +16,28 @@
 #include <stdio.h>
 #include <string.h>
 
+static int launch_gui_from_cli(
+    const scratch_cli_opts_t *opts,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg
+) {
+    assert(opts != NULL);
+    assert(paths != NULL && cfg != NULL);
+
+    const bool explicit_open = (opts->cmd == SCRATCH_CMD_SHOW || opts->cmd == SCRATCH_CMD_TOGGLE);
+    const scratch_ui_launch_opts_t ui_opts = {
+        .start_hidden = opts->daemon || (!explicit_open && cfg->window_start_hidden),
+        .daemon_mode = opts->daemon,
+        .prefer_show = (opts->cmd == SCRATCH_CMD_SHOW),
+        .open_settings = false,
+        .open_pair_dialog = false,
+        .verbose = opts->verbose,
+        .no_anim = opts->no_anim,
+        .explicit_config_path = opts->config_path
+    };
+    return scratch_ui_run(paths, cfg, &ui_opts);
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 0);
     assert(argc == 0 || argv != NULL);
@@ -37,11 +59,9 @@ int main(int argc, char **argv) {
         (void)fputs("scratch: failed to resolve XDG Base Directory paths (is HOME set?)\n", stderr);
         return 1;
     }
-
     if (opts.cmd == SCRATCH_CMD_INIT_CONFIG) {
         return scratch_cli_execute(&opts, &paths, NULL);
     }
-
     if (scratch_xdg_ensure_dirs(&paths) != SCRATCH_XDG_OK) {
         (void)fputs("scratch: failed to create required XDG application directories\n", stderr);
         return 1;
@@ -62,17 +82,5 @@ int main(int argc, char **argv) {
     }
 
     const int rc = scratch_cli_execute(&opts, &paths, &cfg);
-    if (rc == SCRATCH_CLI_RC_LAUNCH_GUI) {
-        const bool explicit_open = (opts.cmd == SCRATCH_CMD_SHOW || opts.cmd == SCRATCH_CMD_TOGGLE);
-        const scratch_ui_launch_opts_t ui_opts = {
-            .start_hidden = opts.daemon || (!explicit_open && cfg.window_start_hidden),
-            .open_settings = false,
-            .open_pair_dialog = false,
-            .verbose = opts.verbose,
-            .no_anim = opts.no_anim,
-            .explicit_config_path = opts.config_path
-        };
-        return scratch_ui_run(&paths, &cfg, &ui_opts);
-    }
-    return rc;
+    return (rc == SCRATCH_CLI_RC_LAUNCH_GUI) ? launch_gui_from_cli(&opts, &paths, &cfg) : rc;
 }

@@ -602,6 +602,25 @@ static bool line_contains_ci(const char *hay, size_t hay_len, const char *needle
     return false;
 }
 
+static size_t utf8_safe_prefix_len(const char *s, size_t len, size_t max_bytes) {
+    assert(s != NULL || len == 0U);
+    assert(max_bytes < SCRATCH_OCCUR_PREVIEW_MAX);
+
+    if (len <= max_bytes) {
+        return len;
+    }
+    size_t n = max_bytes;
+    if (n > 0U && (((unsigned char)s[n] & 0xC0U) == 0x80U)) {
+        for (size_t step = 0U; step < 4U && n > 0U && (((unsigned char)s[n - 1U] & 0xC0U) == 0x80U); ++step) {
+            n--;
+        }
+        if (n > 0U && (((unsigned char)s[n - 1U] & 0xC0U) == 0xC0U)) {
+            n--;
+        }
+    }
+    return n;
+}
+
 scratch_core_status_t scratch_core_occur_filter(
     const char *text,
     size_t text_len,
@@ -639,18 +658,19 @@ scratch_core_status_t scratch_core_occur_filter(
         }
 
         if (line_contains_ci(text + pos, line_len, query, qlen)) {
-            if (matched < max_matches) {
-                const size_t prev_len = (line_len < SCRATCH_OCCUR_PREVIEW_MAX - 1U)
-                    ? line_len
-                    : (SCRATCH_OCCUR_PREVIEW_MAX - 1U);
-                out_matches[matched].line_number = line_no;
-                out_matches[matched].byte_offset = pos;
-                out_matches[matched].line_len = line_len;
-                if (prev_len > 0U) {
-                    memcpy(out_matches[matched].preview, text + pos, prev_len);
-                }
-                out_matches[matched].preview[prev_len] = '\0';
-                matched++;
+            const size_t prev_len = utf8_safe_prefix_len(
+                text + pos, line_len, SCRATCH_OCCUR_PREVIEW_MAX - 1U
+            );
+            out_matches[matched].line_number = line_no;
+            out_matches[matched].byte_offset = pos;
+            out_matches[matched].line_len = line_len;
+            if (prev_len > 0U) {
+                memcpy(out_matches[matched].preview, text + pos, prev_len);
+            }
+            out_matches[matched].preview[prev_len] = '\0';
+            matched++;
+            if (matched >= max_matches) {
+                break;
             }
         }
 

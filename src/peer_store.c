@@ -291,7 +291,7 @@ static scratch_peer_status_t fsync_dir_path(const char *dir_path) {
     assert(dir_path != NULL);
     assert(dir_path[0] == '/');
 
-    const int dfd = open(dir_path, O_RDONLY | O_DIRECTORY);
+    const int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         return SCRATCH_PEER_ERR_IO;
     }
@@ -328,7 +328,7 @@ static int open_exclusive_tmp(const char *dir_path, char *tmp_path, size_t tmp_c
         if (n < 0 || (size_t)n >= tmp_cap) {
             return -1;
         }
-        const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600U);
+        const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600U);
         if (fd >= 0) {
             return fd;
         }
@@ -386,7 +386,7 @@ static scratch_peer_status_t open_strict_fd(
     *out_fd = -1;
     *out_size = 0U;
 
-    const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) {
             return SCRATCH_PEER_ERR_NOT_FOUND;
@@ -1218,7 +1218,7 @@ static void vv_upsert_entry(
         }
     }
     if (*count < PEER_STORE_MAX_VV_ENTRIES) {
-        (void)snprintf(entries[*count].peer_id, sizeof(entries[*count].peer_id), "%s", key);
+        (void)snprintf(entries[*count].peer_id, sizeof(entries[*count].peer_id), "%.32s", key);
         entries[*count].counter = val;
         (*count)++;
     }
@@ -1332,6 +1332,127 @@ static scratch_peer_status_t load_vv_file(scratch_peer_store_t *store) {
     size_t count = 0U;
     const bool ok = parse_vv_json((const char *)raw, raw_len, entries, &count)
         && serialize_vv_json(entries, count, store->local_vv_json, sizeof(store->local_vv_json));
+    free(raw);
+    return ok ? SCRATCH_PEER_OK : SCRATCH_PEER_ERR_FORMAT;
+}
+
+static bool is_valid_canonical_hlc(const char *s) {
+    _Static_assert(SCRATCHSYNC_HLC_MAX_LEN == 54U, "HLC len must be 54");
+    if (s == NULL) {
+        return false;
+    }
+    if (s[0] == '\0') {
+        return true;
+    }
+    const size_t len = strnlen(s, SCRATCHSYNC_HLC_BUF_LEN);
+    assert(len <= SCRATCHSYNC_HLC_BUF_LEN);
+    if (len != SCRATCHSYNC_HLC_MAX_LEN || s[16] != '-' || s[21] != '-') {
+        return false;
+    }
+    for (size_t i = 0U; i < SCRATCHSYNC_HLC_MAX_LEN; ++i) {
+        if (i == 16U || i == 21U) {
+            continue;
+        }
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t now_unix_ms_peer(void) {
+    _Static_assert(SCRATCHSYNC_HLC_MAX_LEN == 54U, "HLC len must be 54");
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        return 1U;
+    }
+    assert(ts.tv_nsec >= 0);
+    return ((uint64_t)ts.tv_sec * 1000U) + ((uint64_t)ts.tv_nsec / 1000000U);
+}
+
+static bool parse_sync_state_json(
+    const char *json,
+    size_t len,
+    char out_hlc[SCRATCHSYNC_HLC_BUF_LEN],
+    char out_disk_sha[65],
+    uint64_t *out_vv_counter
+) {
+    assert(json != NULL);
+    assert(out_hlc != NULL && out_disk_sha != NULL && out_vv_counter != NULL);
+
+    out_hlc[0] = '\0';
+    out_disk_sha[0] = '\0';
+    *out_vv_counter = 0U;
+    jparse_t jp = { json, len, 0U };
+    if (!jp_expect_char(&jp, '{')) {
+        return false;
+    }
+    jp_skip_ws(&jp);
+    if (jp.pos < jp.len && jp.src[jp.pos] == '}') {
+        return true;
+    }
+    for (size_t i = 0U; i < 16U; ++i) {
+        char key[32];
+        if (!jp_parse_string(&jp, key, sizeof(key)) || !jp_expect_char(&jp, ':')) {
+            return false;
+        }
+        bool ok = true;
+        if (strcmp(key, "local_hlc") == 0) {
+            char hbuf[128];
+            ok = jp_parse_string(&jp, hbuf, sizeof(hbuf));
+            if (ok && hbuf[0] != '\0' && is_valid_canonical_hlc(hbuf)) {
+                memcpy(out_hlc, hbuf, SCRATCHSYNC_HLC_BUF_LEN);
+            } else if (ok) {
+                out_hlc[0] = '\0';
+            }
+        } else if (strcmp(key, "last_known_disk_sha") == 0) {
+            char sbuf[65];
+            ok = jp_parse_string(&jp, sbuf, sizeof(sbuf));
+            if (ok && is_valid_sha256_hex(sbuf)) {
+                memcpy(out_disk_sha, sbuf, 65U);
+            }
+        } else if (strcmp(key, "last_known_vv_counter") == 0) {
+            ok = jp_parse_u64(&jp, out_vv_counter);
+        } else {
+            ok = jp_skip_value(&jp);
+        }
+        if (!ok) {
+            return false;
+        }
+        jp_skip_ws(&jp);
+        if (jp.pos < jp.len && jp.src[jp.pos] == ',') {
+            jp.pos++;
+            continue;
+        }
+        return jp_expect_char(&jp, '}');
+    }
+    return false;
+}
+
+static scratch_peer_status_t load_state_file(scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->state_file[0] == '/');
+
+    store->local_hlc[0] = '\0';
+    store->last_known_disk_sha[0] = '\0';
+    store->last_known_vv_counter = 0U;
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0U;
+    const scratch_peer_status_t rst = read_file_strict(
+        store->state_file, 1024U, true, &raw, &raw_len
+    );
+    if (rst == SCRATCH_PEER_ERR_NOT_FOUND) {
+        return SCRATCH_PEER_OK;
+    }
+    if (rst != SCRATCH_PEER_OK) {
+        return rst;
+    }
+    const bool ok = parse_sync_state_json(
+        (const char *)raw, raw_len,
+        store->local_hlc, store->last_known_disk_sha, &store->last_known_vv_counter
+    );
     free(raw);
     return ok ? SCRATCH_PEER_OK : SCRATCH_PEER_ERR_FORMAT;
 }
@@ -1639,8 +1760,15 @@ scratch_peer_status_t scratch_peer_store_load(
         "%s/sync_vv.json",
         paths->data_home
     );
+    const int s_len = snprintf(
+        store->state_file,
+        sizeof(store->state_file),
+        "%s/sync_state.json",
+        paths->data_home
+    );
     if (b_len < 0 || (size_t)b_len >= sizeof(store->base_store_dir)
-        || v_len < 0 || (size_t)v_len >= sizeof(store->vv_file)) {
+        || v_len < 0 || (size_t)v_len >= sizeof(store->vv_file)
+        || s_len < 0 || (size_t)s_len >= sizeof(store->state_file)) {
         return SCRATCH_PEER_ERR_INVALID;
     }
 
@@ -1656,6 +1784,9 @@ scratch_peer_status_t scratch_peer_store_load(
     }
     if (st == SCRATCH_PEER_OK) {
         st = load_vv_file(store);
+    }
+    if (st == SCRATCH_PEER_OK) {
+        st = load_state_file(store);
     }
     if (st != SCRATCH_PEER_OK) {
         scratch_peer_store_zeroize(store);
@@ -1679,12 +1810,16 @@ scratch_peer_status_t scratch_peer_store_save(const scratch_peer_store_t *store)
         return st;
     }
     const char *vv = (store->local_vv_json[0] != '\0') ? store->local_vv_json : "{}";
-    return atomic_write_0600(
+    st = atomic_write_0600(
         store->paths.data_home,
         store->vv_file,
         (const uint8_t *)vv,
         strnlen(vv, SCRATCH_VV_JSON_MAX)
     );
+    if (st != SCRATCH_PEER_OK) {
+        return st;
+    }
+    return scratch_peer_store_save_state(store);
 }
 
 scratch_peer_status_t scratch_peer_store_upsert_peer(
@@ -1824,7 +1959,7 @@ scratch_peer_status_t scratch_peer_store_add_endpoint(
     return scratch_peer_store_save(store);
 }
 
-scratch_peer_status_t scratch_peer_store_bump_local_vv(scratch_peer_store_t *store) {
+scratch_peer_status_t scratch_peer_store_bump_local_vv_mem(scratch_peer_store_t *store) {
     assert(store != NULL);
     assert(store->identity.loaded);
 
@@ -1857,12 +1992,239 @@ scratch_peer_status_t scratch_peer_store_bump_local_vv(scratch_peer_store_t *sto
     if (!serialize_vv_json(entries, count, store->local_vv_json, sizeof(store->local_vv_json))) {
         return SCRATCH_PEER_ERR_FORMAT;
     }
+    return scratch_peer_store_tick_hlc_mem(store);
+}
+
+scratch_peer_status_t scratch_peer_store_tick_hlc_mem(scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->identity.loaded);
+
+    if (store == NULL || !store->identity.loaded || !is_valid_peer_id(store->identity.peer_id)) {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    char next_hlc[SCRATCHSYNC_HLC_BUF_LEN];
+    const char *prev_hlc = (store->local_hlc[0] != '\0' && is_valid_canonical_hlc(store->local_hlc))
+        ? store->local_hlc : NULL;
+    const int32_t rc = scratchsync_hlc_tick(
+        prev_hlc,
+        now_unix_ms_peer(),
+        store->identity.peer_id,
+        next_hlc,
+        sizeof(next_hlc)
+    );
+    if (rc != SCRATCHSYNC_OK) {
+        return SCRATCH_PEER_ERR_CRYPTO;
+    }
+    memcpy(store->local_hlc, next_hlc, sizeof(store->local_hlc));
+    return SCRATCH_PEER_OK;
+}
+
+scratch_peer_status_t scratch_peer_store_absorb_hlc_mem(
+    scratch_peer_store_t *store,
+    const char *remote_hlc
+) {
+    assert(store != NULL);
+    if (store == NULL) {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    assert(store->paths.data_home[0] == '/' || store->identity.loaded);
+
+    if (remote_hlc == NULL || remote_hlc[0] == '\0' || !is_valid_canonical_hlc(remote_hlc)) {
+        return SCRATCH_PEER_OK;
+    }
+    if (store->local_hlc[0] == '\0' || strcmp(remote_hlc, store->local_hlc) > 0) {
+        memcpy(store->local_hlc, remote_hlc, SCRATCHSYNC_HLC_BUF_LEN);
+    }
+    return SCRATCH_PEER_OK;
+}
+
+scratch_peer_status_t scratch_peer_store_save_state(const scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->paths.data_home[0] == '/');
+
+    if (store == NULL || store->paths.data_home[0] != '/' || store->state_file[0] != '/') {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    char payload[512];
+    const int n = snprintf(
+        payload,
+        sizeof(payload),
+        "{\"last_known_disk_sha\":\"%s\",\"last_known_vv_counter\":%llu,\"local_hlc\":\"%s\"}\n",
+        store->last_known_disk_sha,
+        (unsigned long long)store->last_known_vv_counter,
+        store->local_hlc
+    );
+    if (n <= 0 || (size_t)n >= sizeof(payload)) {
+        return SCRATCH_PEER_ERR_FORMAT;
+    }
     return atomic_write_0600(
         store->paths.data_home,
-        store->vv_file,
-        (const uint8_t *)store->local_vv_json,
-        strlen(store->local_vv_json)
+        store->state_file,
+        (const uint8_t *)payload,
+        (size_t)n
     );
+}
+
+uint64_t scratch_peer_store_local_vv_counter(const scratch_peer_store_t *store) {
+    assert(store != NULL);
+    if (store == NULL || !store->identity.loaded) {
+        return 0U;
+    }
+    assert(store->identity.peer_id[0] != '\0');
+
+    vv_entry_t entries[PEER_STORE_MAX_VV_ENTRIES];
+    size_t count = 0U;
+    const size_t cur_len = strnlen(store->local_vv_json, sizeof(store->local_vv_json));
+    if (cur_len == 0U || !parse_vv_json(store->local_vv_json, cur_len, entries, &count)) {
+        return 0U;
+    }
+    for (size_t i = 0U; i < count && i < PEER_STORE_MAX_VV_ENTRIES; ++i) {
+        if (strcmp(entries[i].peer_id, store->identity.peer_id) == 0) {
+            return entries[i].counter;
+        }
+    }
+    return 0U;
+}
+
+scratch_peer_status_t scratch_peer_store_load_peer_base_sha(
+    const scratch_peer_store_t *store,
+    const char *peer_id,
+    char out_sha[65]
+) {
+    assert(store != NULL);
+    assert(out_sha != NULL);
+
+    if (store == NULL || out_sha == NULL) {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    out_sha[0] = '\0';
+    if (!is_valid_peer_id(peer_id)) {
+        return SCRATCH_PEER_OK;
+    }
+    char ref_path[SCRATCH_PATH_MAX];
+    const int r_len = snprintf(ref_path, sizeof(ref_path), "%s/peer_%s.ref", store->base_store_dir, peer_id);
+    if (r_len < 0 || (size_t)r_len >= sizeof(ref_path)) {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    uint8_t *ref_buf = NULL;
+    size_t ref_len = 0U;
+    const scratch_peer_status_t st = read_file_strict(ref_path, 80U, false, &ref_buf, &ref_len);
+    if (st == SCRATCH_PEER_ERR_NOT_FOUND) {
+        return SCRATCH_PEER_OK;
+    }
+    if (st != SCRATCH_PEER_OK) {
+        return st;
+    }
+    char sha_hex[65] = { 0 };
+    if (ref_len >= 64U) {
+        memcpy(sha_hex, ref_buf, 64U);
+        sha_hex[64] = '\0';
+    }
+    free(ref_buf);
+    if (!is_valid_sha256_hex(sha_hex)) {
+        return SCRATCH_PEER_OK;
+    }
+    char blob_path[SCRATCH_PATH_MAX];
+    const int b_len = snprintf(blob_path, sizeof(blob_path), "%s/%s.txt", store->base_store_dir, sha_hex);
+    struct stat bst;
+    if (b_len > 0 && (size_t)b_len < sizeof(blob_path)
+        && lstat(blob_path, &bst) == 0 && S_ISREG(bst.st_mode)) {
+        memcpy(out_sha, sha_hex, 65U);
+    }
+    return SCRATCH_PEER_OK;
+}
+
+scratch_peer_status_t scratch_peer_store_save_vv(const scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->vv_file[0] == '/');
+
+    if (store == NULL || store->paths.data_home[0] != '/' || store->vv_file[0] != '/') {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+    const char *vv = (store->local_vv_json[0] != '\0') ? store->local_vv_json : "{}";
+    const scratch_peer_status_t st = atomic_write_0600(
+        store->paths.data_home,
+        store->vv_file,
+        (const uint8_t *)vv,
+        strnlen(vv, SCRATCH_VV_JSON_MAX)
+    );
+    if (st != SCRATCH_PEER_OK) {
+        return st;
+    }
+    if (store->state_file[0] == '/') {
+        return scratch_peer_store_save_state(store);
+    }
+    return SCRATCH_PEER_OK;
+}
+
+scratch_peer_status_t scratch_peer_store_bump_local_vv(scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->identity.loaded);
+
+    const scratch_peer_status_t st = scratch_peer_store_bump_local_vv_mem(store);
+    if (st != SCRATCH_PEER_OK) {
+        return st;
+    }
+    return scratch_peer_store_save_vv(store);
+}
+
+scratch_peer_status_t scratch_peer_store_reload_peers(scratch_peer_store_t *store) {
+    assert(store != NULL);
+    assert(store->paths.data_home[0] == '/');
+
+    if (store == NULL || store->paths.data_home[0] != '/') {
+        return SCRATCH_PEER_ERR_INVALID;
+    }
+
+    scratch_peer_store_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.paths = store->paths;
+    (void)snprintf(tmp.vv_file, sizeof(tmp.vv_file), "%s", store->vv_file);
+    (void)snprintf(tmp.state_file, sizeof(tmp.state_file), "%s", store->state_file);
+
+    scratch_peer_status_t st = load_peers_json(&store->paths, &tmp);
+    if (st != SCRATCH_PEER_OK) {
+        scratch_peer_store_zeroize(&tmp);
+        return st;
+    }
+
+    const scratch_peer_status_t vv_st = load_vv_file(&tmp);
+    if (vv_st == SCRATCH_PEER_OK) {
+        vv_entry_t merged[PEER_STORE_MAX_VV_ENTRIES];
+        size_t count = 0U;
+        const size_t cur_len = strnlen(store->local_vv_json, sizeof(store->local_vv_json));
+        const size_t disk_len = strnlen(tmp.local_vv_json, sizeof(tmp.local_vv_json));
+        if (cur_len > 0U) {
+            (void)parse_vv_json(store->local_vv_json, cur_len, merged, &count);
+        }
+        if (disk_len > 0U) {
+            vv_entry_t disk_entries[PEER_STORE_MAX_VV_ENTRIES];
+            size_t disk_count = 0U;
+            if (parse_vv_json(tmp.local_vv_json, disk_len, disk_entries, &disk_count)) {
+                for (size_t i = 0U; i < disk_count && i < PEER_STORE_MAX_VV_ENTRIES; ++i) {
+                    vv_upsert_entry(merged, &count, disk_entries[i].peer_id, disk_entries[i].counter);
+                }
+            }
+        }
+        (void)serialize_vv_json(merged, count, store->local_vv_json, sizeof(store->local_vv_json));
+    }
+    if (load_state_file(&tmp) == SCRATCH_PEER_OK) {
+        (void)scratch_peer_store_absorb_hlc_mem(store, tmp.local_hlc);
+        if (store->last_known_disk_sha[0] == '\0' && tmp.last_known_disk_sha[0] != '\0') {
+            memcpy(store->last_known_disk_sha, tmp.last_known_disk_sha, sizeof(store->last_known_disk_sha));
+            store->last_known_vv_counter = tmp.last_known_vv_counter;
+        }
+    }
+
+    for (size_t i = 0U; i < SCRATCHSYNC_MAX_PEERS; ++i) {
+        secure_zero(&store->peers[i], sizeof(store->peers[i]));
+    }
+    for (size_t i = 0U; i < tmp.peer_count && i < SCRATCHSYNC_MAX_PEERS; ++i) {
+        store->peers[i] = tmp.peers[i];
+    }
+    store->peer_count = tmp.peer_count;
+    scratch_peer_store_zeroize(&tmp);
+    return SCRATCH_PEER_OK;
 }
 
 scratch_peer_status_t scratch_peer_store_set_vv(

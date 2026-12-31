@@ -68,7 +68,7 @@ static scratch_storage_status_t fsync_dir_path(const char *dir_path) {
     assert(dir_path != NULL);
     assert(dir_path[0] == '/');
 
-    const int dirfd = open(dir_path, O_RDONLY | O_DIRECTORY);
+    const int dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) {
         return SCRATCH_STORAGE_ERR_IO;
     }
@@ -117,7 +117,7 @@ static scratch_storage_status_t atomic_write_file(
         if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
             return SCRATCH_STORAGE_ERR_INVALID;
         }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600U);
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600U);
         if (fd >= 0) {
             break;
         }
@@ -157,7 +157,7 @@ static scratch_storage_status_t read_regular_file(
     *out_text = NULL;
     *out_len = 0U;
 
-    const int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return (errno == ENOENT) ? SCRATCH_STORAGE_ERR_NOT_FOUND : SCRATCH_STORAGE_ERR_IO;
     }
@@ -220,7 +220,13 @@ static int acquire_data_lock(const scratch_xdg_paths_t *paths) {
         return -1;
     }
 
-    const int fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600U);
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600U);
+    if (fd < 0 && errno == ENOENT) {
+        if (scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
+            return -1;
+        }
+        fd = open(lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600U);
+    }
     if (fd < 0) {
         return -1;
     }
@@ -318,10 +324,6 @@ scratch_storage_status_t scratch_storage_save_buffer(
     }
     assert(paths != NULL);
     assert(len <= SCRATCH_MAX_BUFFER_BYTES);
-
-    if (scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
-        return SCRATCH_STORAGE_ERR_IO;
-    }
 
     char target[SCRATCH_PATH_MAX];
     const char *ext = scratch_format_mode_extension(fmt);
@@ -572,10 +574,6 @@ scratch_storage_status_t scratch_storage_append_buffer(
     assert(paths != NULL);
     assert(incoming_len <= SCRATCH_MAX_BUFFER_BYTES);
 
-    if (scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
-        return SCRATCH_STORAGE_ERR_IO;
-    }
-
     char target[SCRATCH_PATH_MAX];
     const char *ext = scratch_format_mode_extension(fmt);
     if (scratch_xdg_buffer_path(paths, ext, target, sizeof(target)) != SCRATCH_XDG_OK) {
@@ -765,6 +763,33 @@ static int format_archive_basename(
     );
 }
 
+static int check_archive_seq_exists(
+    const char *archives_dir,
+    const char *clean_reason,
+    const struct tm *tm_now,
+    size_t seq
+) {
+    assert(archives_dir != NULL);
+    assert(clean_reason != NULL);
+    assert(tm_now != NULL);
+
+    char cand_base[SCRATCH_MAX_ARCHIVE_NAME];
+    char cand_path[SCRATCH_PATH_MAX];
+    const int bn = format_archive_basename(tm_now, clean_reason, seq, cand_base, sizeof(cand_base));
+    if (bn < 0 || (size_t)bn >= sizeof(cand_base)) {
+        return -1;
+    }
+    const int tn = snprintf(cand_path, sizeof(cand_path), "%s/%s", archives_dir, cand_base);
+    if (tn < 0 || (size_t)tn >= sizeof(cand_path)) {
+        return -1;
+    }
+    struct stat st;
+    if (lstat(cand_path, &st) == 0) {
+        return 1;
+    }
+    return (errno == ENOENT) ? 0 : -1;
+}
+
 static scratch_storage_status_t select_unique_archive_path(
     const char *archives_dir,
     const char *clean_reason,
@@ -778,21 +803,38 @@ static scratch_storage_status_t select_unique_archive_path(
     assert(clean_reason != NULL);
     assert(tm_now != NULL);
 
-    size_t next_seq = 0U;
-    for (size_t seq = 0U; seq < SCRATCH_STORAGE_MAX_NAME_TRIES; ++seq) {
-        char cand_base[SCRATCH_MAX_ARCHIVE_NAME];
-        char cand_path[SCRATCH_PATH_MAX];
-        const int bn = format_archive_basename(tm_now, clean_reason, seq, cand_base, sizeof(cand_base));
-        if (bn < 0 || (size_t)bn >= sizeof(cand_base)) {
-            return SCRATCH_STORAGE_ERR_INVALID;
+    size_t start_seq = 0U;
+    const int s0 = check_archive_seq_exists(archives_dir, clean_reason, tm_now, 0U);
+    if (s0 < 0) {
+        return SCRATCH_STORAGE_ERR_IO;
+    }
+    size_t next_seq = SCRATCH_STORAGE_MAX_NAME_TRIES;
+    if (s0 == 0) {
+        /* If seq=0 was pruned during a >64/sec burst, seq=64 must exist in [1..99]. */
+        const int s64 = check_archive_seq_exists(
+            archives_dir, clean_reason, tm_now, SCRATCH_MAX_ARCHIVES
+        );
+        if (s64 < 0) {
+            return SCRATCH_STORAGE_ERR_IO;
         }
-        const int tn = snprintf(cand_path, sizeof(cand_path), "%s/%s", archives_dir, cand_base);
-        if (tn < 0 || (size_t)tn >= sizeof(cand_path)) {
-            return SCRATCH_STORAGE_ERR_INVALID;
+        if (s64 == 0) {
+            next_seq = 0U;
+        } else {
+            start_seq = SCRATCH_MAX_ARCHIVES + 1U;
         }
-        struct stat st;
-        if (lstat(cand_path, &st) == 0) {
-            next_seq = seq + 1U;
+    } else {
+        start_seq = 1U;
+    }
+
+    for (size_t seq = start_seq; next_seq >= SCRATCH_STORAGE_MAX_NAME_TRIES
+         && seq < SCRATCH_STORAGE_MAX_NAME_TRIES; ++seq) {
+        const int ex = check_archive_seq_exists(archives_dir, clean_reason, tm_now, seq);
+        if (ex < 0) {
+            return SCRATCH_STORAGE_ERR_IO;
+        }
+        if (ex == 0) {
+            next_seq = seq;
+            break;
         }
     }
 
@@ -824,7 +866,8 @@ scratch_storage_status_t scratch_storage_archive_snapshot(
     assert(paths != NULL);
     assert(len <= SCRATCH_MAX_BUFFER_BYTES);
 
-    if (scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
+    struct stat ast;
+    if (stat(paths->archives_dir, &ast) != 0 && scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
         return SCRATCH_STORAGE_ERR_IO;
     }
 
@@ -837,26 +880,28 @@ scratch_storage_status_t scratch_storage_archive_snapshot(
         return SCRATCH_STORAGE_ERR_IO;
     }
 
+    const int lock_fd = acquire_data_lock(paths);
+    if (lock_fd < 0) {
+        return SCRATCH_STORAGE_ERR_LOCK;
+    }
+
     char basename[SCRATCH_MAX_ARCHIVE_NAME];
     char target[SCRATCH_PATH_MAX];
     scratch_storage_status_t st = select_unique_archive_path(
         paths->archives_dir, clean_reason, &tm_now, basename, sizeof(basename), target, sizeof(target)
     );
-    if (st != SCRATCH_STORAGE_OK) {
-        return st;
+    if (st == SCRATCH_STORAGE_OK) {
+        st = atomic_write_file(paths->archives_dir, target, text, len);
     }
-
-    st = atomic_write_file(paths->archives_dir, target, text, len);
-    if (st != SCRATCH_STORAGE_OK) {
-        return st;
+    if (st == SCRATCH_STORAGE_OK) {
+        prune_excess_archives(paths->archives_dir);
     }
+    release_data_lock(lock_fd);
 
-    prune_excess_archives(paths->archives_dir);
-
-    if (out_filename != NULL && out_filename_cap > 0U) {
+    if (st == SCRATCH_STORAGE_OK && out_filename != NULL && out_filename_cap > 0U) {
         (void)snprintf(out_filename, out_filename_cap, "%s", basename);
     }
-    return SCRATCH_STORAGE_OK;
+    return st;
 }
 
 scratch_storage_status_t scratch_storage_list_archives(
@@ -936,10 +981,6 @@ scratch_storage_status_t scratch_storage_save_window_state(
     assert(paths != NULL);
     assert(width >= SCRATCH_WINDOW_WIDTH_MIN);
 
-    if (scratch_xdg_ensure_dirs(paths) != SCRATCH_XDG_OK) {
-        return SCRATCH_STORAGE_ERR_IO;
-    }
-
     char ini[256];
     const int n = snprintf(
         ini,
@@ -952,7 +993,13 @@ scratch_storage_status_t scratch_storage_save_window_state(
     if (n < 0 || (size_t)n >= sizeof(ini)) {
         return SCRATCH_STORAGE_ERR_INVALID;
     }
-    return atomic_write_file(paths->state_home, paths->window_state, ini, (size_t)n);
+    scratch_storage_status_t st = atomic_write_file(
+        paths->state_home, paths->window_state, ini, (size_t)n
+    );
+    if (st != SCRATCH_STORAGE_OK && scratch_xdg_ensure_dirs(paths) == SCRATCH_XDG_OK) {
+        st = atomic_write_file(paths->state_home, paths->window_state, ini, (size_t)n);
+    }
+    return st;
 }
 
 scratch_storage_status_t scratch_storage_load_window_state(

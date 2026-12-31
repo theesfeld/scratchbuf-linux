@@ -4,7 +4,8 @@
 /**
  * @file ui_settings.h
  * @brief Modern libadwaita 1.10 3-page `AdwPreferencesDialog` (Appearance,
- *        Behavior, Peer Sync with QR/SAS pairing), Archives Snapshot `AdwDialog`,
+ *        Behavior, zero-friction Peer Sync with Nearby 6-digit PIN, Safety Words,
+ *        and collapsed Remote/QR/Advanced expanders), Archives Snapshot `AdwDialog`,
  *        and `AdwAboutDialog`.
  */
 
@@ -79,6 +80,12 @@ void scratch_ui_settings_refresh_sync(scratch_settings_view_t *view);
 
 /** Switch an already-open Settings dialog to the named preferences page (`"appearance"`, `"behavior"`, `"sync"`). */
 void scratch_ui_settings_select_page(scratch_settings_view_t *view, const char *page_name);
+
+/**
+ * Force-close an open Settings dialog during application shutdown, cancelling
+ * periodic timers and detaching app callbacks immediately. Safe with `NULL`.
+ */
+void scratch_ui_settings_force_close(scratch_settings_view_t *view);
 
 /**
  * Present the Archives Snapshot browser `AdwDialog` with live preview and

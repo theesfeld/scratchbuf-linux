@@ -3,7 +3,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(scratchbuf
-    VERSION 1.1.1
+    VERSION 1.2.0
     DESCRIPTION "Persistent Emacs *scratch* buffer for Linux with inline math, Markdown, Org-mode, and P2P sync"
     LANGUAGES C
 )
@@ -118,11 +118,12 @@ if(_SCRATCHBUF_CORE_ARCHIVE)
     target_link_libraries(scratch_core_io PUBLIC "${_SCRATCHBUF_CORE_ARCHIVE}")
 endif()
 
-# Peer Sync library (Peer Store, Noise XXpsk3/IKpsk2, Avahi mDNS, BlueZ BLE L2CAP)
-set_source_files_properties(src/peer_store.c src/sync_net.c src/ble_sync.c
+# Peer Sync library (Peer Store, Noise XXpsk3/IKpsk2, Avahi + RFC 6762 mDNS, BlueZ BLE L2CAP)
+set_source_files_properties(src/peer_store.c src/mdns_fallback.c src/sync_net.c src/ble_sync.c
     PROPERTIES COMPILE_DEFINITIONS _DEFAULT_SOURCE)
 add_library(scratch_sync STATIC
     src/peer_store.c
+    src/mdns_fallback.c
     src/ble_sync.c
     src/sync_net.c
 )
@@ -262,6 +263,22 @@ install(FILES config/config.ini.example
 install(FILES README.md LICENSE CHANGELOG.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/scratchbuf"
 )
-install(FILES data/scratchbuf.service
-    DESTINATION "lib/systemd/user"
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/scratchbuf.service.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/scratchbuf.service"
+    @ONLY
+)
+set(SCRATCH_SYSTEMD_USER_UNIT_DIR ""
+    CACHE STRING "Optional override for systemd --user service unit install directory")
+if(SCRATCH_SYSTEMD_USER_UNIT_DIR STREQUAL "")
+    if(CMAKE_INSTALL_PREFIX MATCHES "^/usr(/|$)")
+        set(_SCRATCH_SYSTEMD_DIR "lib/systemd/user")
+    else()
+        set(_SCRATCH_SYSTEMD_DIR "${CMAKE_INSTALL_DATADIR}/systemd/user")
+    endif()
+else()
+    set(_SCRATCH_SYSTEMD_DIR "${SCRATCH_SYSTEMD_USER_UNIT_DIR}")
+endif()
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/scratchbuf.service"
+    DESTINATION "${_SCRATCH_SYSTEMD_DIR}"
 )

@@ -23,15 +23,21 @@
 
 #include <adwaita.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <glib-unix.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <time.h>
+#include <unistd.h>
 
 #define SCRATCH_SAVE_DEBOUNCE_MS 250U
-#define SCRATCH_EXTRA_CSS_MAX 2048U
+#define SCRATCH_EXTRA_CSS_MAX 3072U
+#define SCRATCH_LOCK_IPC_RETRIES 10U
 
 typedef struct {
     AdwApplication *adw_app;
@@ -42,8 +48,12 @@ typedef struct {
     GtkWidget *sync_pill_btn;
     GtkCssProvider *css_provider;
     GtkSettings *gtk_settings;
+    AdwStyleManager *style_manager;
     gulong anim_notify_id;
+    gulong dark_notify_id;
+    gulong hc_notify_id;
     GSimpleAction *format_action;
+    GCancellable *clipboard_cancellable;
 
     scratch_xdg_paths_t paths;
     scratch_config_t cfg;
@@ -60,11 +70,15 @@ typedef struct {
     scratch_sync_net_t *sync_net;
     scratch_emacs_injector_t *emacs_injector;
 
+    int daemon_lock_fd;
     guint save_timer_id;
     guint sigint_id;
     guint sigterm_id;
     bool dirty;
     bool app_held;
+    bool conflict_reviewed;
+    bool last_pairing_succeeded;
+    char last_announced_peer_id[SCRATCHSYNC_PEER_ID_HEX_BUF_LEN];
 } scratch_app_t;
 
 /* =========================== Forward Declarations =========================== */
@@ -93,7 +107,31 @@ static void show_toast(scratch_app_t *app, const char *msg) {
     assert(msg != NULL);
 
     AdwToast *toast = adw_toast_new(msg);
+    adw_toast_set_use_markup(toast, FALSE);
     adw_toast_set_timeout(toast, 2U);
+    adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(app->toast_overlay), toast);
+}
+
+static void show_action_toast(
+    scratch_app_t *app,
+    const char *msg,
+    const char *btn_label,
+    const char *action_name,
+    guint timeout_secs
+) {
+    if (app == NULL || msg == NULL || app->toast_overlay == NULL) {
+        return;
+    }
+    assert(app != NULL);
+    assert(msg != NULL);
+
+    AdwToast *toast = adw_toast_new(msg);
+    adw_toast_set_use_markup(toast, FALSE);
+    adw_toast_set_timeout(toast, timeout_secs);
+    if (btn_label != NULL && action_name != NULL) {
+        adw_toast_set_button_label(toast, btn_label);
+        adw_toast_set_action_name(toast, action_name);
+    }
     adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(app->toast_overlay), toast);
 }
 
@@ -164,6 +202,14 @@ static void apply_theme_live(scratch_app_t *app) {
             ".scratch-floating-dropdown { border-radius: 12px; border: 1px solid @scratch_border_subtle; }\n"
             ".scratch-sync-pill { font-size: 11px; min-height: 24px; padding: 0 10px; "
             "border-radius: 999px; color: @scratch_fg_secondary; background-color: @scratch_bg_code_pill; }\n"
+            ".scratch-sync-pill-review { color: @scratch_accent; background-color: @scratch_bg_code_pill; }\n"
+            ".scratch-pin-pill { font-family: \"Intel One Mono\", monospace; font-size: 32px; font-weight: 700; "
+            "font-feature-settings: \"tnum\" 1; letter-spacing: 0.12em; padding: 14px 28px; border-radius: 14px; "
+            "color: @scratch_fg_primary; background-color: @scratch_bg_code_pill; "
+            "border: 1px solid @scratch_border_subtle; }\n"
+            ".scratch-pin-entry { font-family: \"Intel One Mono\", monospace; font-size: 24px; font-weight: 600; "
+            "font-feature-settings: \"tnum\" 1; letter-spacing: 0.14em; }\n"
+            ".scratch-pin-success { color: @scratch_checkbox_done; font-weight: 600; }\n"
             ".scratch-empty-hint { color: @scratch_fg_syntax_dim; font-family: \"%s\", monospace; }\n"
             ".scratch-empty-sub { color: @scratch_fg_syntax_dim; font-size: 11px; }\n"
             ".scratch-find-bar { background-color: @scratch_bg_elevated; border-bottom: 1px solid @scratch_border_subtle; }\n",
@@ -256,9 +302,7 @@ static gboolean on_save_debounce_timeout(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
-static void on_editor_changed(const char *text, size_t len, void *user_data) {
-    (void)text;
-    (void)len;
+static void on_editor_changed(void *user_data) {
     scratch_app_t *app = (scratch_app_t *)user_data;
     assert(app != NULL);
     assert(app->editor != NULL);
@@ -342,11 +386,23 @@ static void reload_buffer_from_disk(scratch_app_t *app, bool notify_sync) {
     assert(app != NULL);
     assert(app->editor != NULL);
 
+    if (app->save_timer_id != 0U) {
+        g_source_remove(app->save_timer_id);
+        app->save_timer_id = 0U;
+    }
+
     char *text = NULL;
     size_t len = 0U;
     if (scratch_storage_load_buffer(&app->paths, app->cfg.editor_format_mode, &text, &len) == SCRATCH_STORAGE_OK &&
         text != NULL) {
-        scratch_editor_set_text(app->editor, text, len, false);
+        size_t cur_len = 0U;
+        char *cur = scratch_editor_dup_text(app->editor, &cur_len);
+        const bool unchanged = (cur != NULL && cur_len == len &&
+                                (len == 0U || memcmp(cur, text, len) == 0));
+        free(cur);
+        if (!unchanged) {
+            scratch_editor_set_text(app->editor, text, len, false);
+        }
         free(text);
         app->dirty = false;
         schedule_emacs_inject_if_enabled(app);
@@ -358,14 +414,23 @@ static void reload_buffer_from_disk(scratch_app_t *app, bool notify_sync) {
 
 static void on_paste_text_ready(GObject *source, GAsyncResult *res, gpointer user_data) {
     scratch_app_t *app = (scratch_app_t *)user_data;
-    assert(app != NULL);
     assert(source != NULL);
 
-    char *pasted = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, NULL);
-    if (pasted == NULL || pasted[0] == '\0') {
+    GError *err = NULL;
+    char *pasted = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
+    if (err != NULL) {
+        const gboolean cancelled = g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+        g_error_free(err);
+        g_free(pasted);
+        (void)cancelled;
+        return;
+    }
+    if (app == NULL || app->editor == NULL || pasted == NULL || pasted[0] == '\0') {
         g_free(pasted);
         return;
     }
+    assert(app->editor != NULL);
+
     flush_pending_save(app, false);
     const scratch_storage_status_t st = scratch_storage_append_buffer(
         &app->paths,
@@ -389,9 +454,12 @@ static void paste_and_append_clipboard(scratch_app_t *app) {
 
     GdkDisplay *disp = gtk_widget_get_display(app->window);
     if (disp != NULL) {
+        if (app->clipboard_cancellable == NULL) {
+            app->clipboard_cancellable = g_cancellable_new();
+        }
         gdk_clipboard_read_text_async(
             gdk_display_get_clipboard(disp),
-            NULL,
+            app->clipboard_cancellable,
             on_paste_text_ready,
             app
         );
@@ -529,6 +597,12 @@ static void open_archives(scratch_app_t *app) {
     assert(app != NULL);
     assert(app->editor != NULL);
 
+    if (app->banner != NULL) {
+        adw_banner_set_revealed(ADW_BANNER(app->banner), FALSE);
+    }
+    app->conflict_reviewed = true;
+    refresh_sync_pill(app);
+
     size_t len = 0U;
     char *cur = scratch_editor_dup_text(app->editor, &len);
     const scratch_settings_callbacks_t cbs = make_settings_callbacks(app);
@@ -552,62 +626,36 @@ static void refresh_sync_pill(scratch_app_t *app) {
     scratch_sync_net_get_status(app->sync_net, &st);
 
     const char *label = "Offline";
+    const char *css_class = NULL;
     if (st.state == SCRATCH_SYNC_STATE_SYNCED) {
         label = "Synced";
+        css_class = "scratch-sync-pill-ok";
     } else if (st.state == SCRATCH_SYNC_STATE_SYNCING) {
         label = "Syncing…";
     } else if (st.state == SCRATCH_SYNC_STATE_LISTENING) {
-        label = "Listening";
+        label = (st.last_sync_unix > 0U) ? "Synced" : "Ready";
+        css_class = (st.last_sync_unix > 0U) ? "scratch-sync-pill-ok" : NULL;
     } else if (st.state == SCRATCH_SYNC_STATE_CONFLICT) {
-        label = "Conflict";
+        if (!app->conflict_reviewed) {
+            label = "Review copy";
+            css_class = "scratch-sync-pill-review";
+        } else {
+            label = "Synced";
+            css_class = "scratch-sync-pill-ok";
+        }
     } else if (st.state == SCRATCH_SYNC_STATE_ERROR) {
-        label = "Sync Error";
+        label = "Offline";
     }
 
     gtk_button_set_label(GTK_BUTTON(app->sync_pill_btn), label);
     gtk_widget_remove_css_class(app->sync_pill_btn, "scratch-sync-pill-ok");
     gtk_widget_remove_css_class(app->sync_pill_btn, "scratch-sync-pill-conflict");
+    gtk_widget_remove_css_class(app->sync_pill_btn, "scratch-sync-pill-review");
     gtk_widget_remove_css_class(app->sync_pill_btn, "scratch-sync-pill-error");
-    if (st.state == SCRATCH_SYNC_STATE_SYNCED) {
-        gtk_widget_add_css_class(app->sync_pill_btn, "scratch-sync-pill-ok");
-    } else if (st.state == SCRATCH_SYNC_STATE_CONFLICT) {
-        gtk_widget_add_css_class(app->sync_pill_btn, "scratch-sync-pill-conflict");
-    } else if (st.state == SCRATCH_SYNC_STATE_ERROR) {
-        gtk_widget_add_css_class(app->sync_pill_btn, "scratch-sync-pill-error");
+    if (css_class != NULL) {
+        gtk_widget_add_css_class(app->sync_pill_btn, css_class);
     }
     gtk_widget_set_visible(app->sync_pill_btn, TRUE);
-}
-
-typedef struct {
-    scratch_app_t *app;
-    char *text;
-    size_t len;
-    bool had_conflict;
-} sync_merge_idle_t;
-
-static gboolean on_sync_merge_main_thread(gpointer user_data) {
-    sync_merge_idle_t *msg = (sync_merge_idle_t *)user_data;
-    assert(msg != NULL);
-    assert(msg->app != NULL);
-
-    scratch_app_t *app = msg->app;
-    scratch_editor_set_text(app->editor, msg->text, msg->len, false);
-    app->dirty = false;
-    schedule_emacs_inject_if_enabled(app);
-    if (msg->had_conflict) {
-        adw_banner_set_revealed(ADW_BANNER(app->banner), TRUE);
-        show_toast(app, "Conflict archived");
-    } else {
-        show_toast(app, "Synced");
-    }
-    refresh_sync_pill(app);
-    if (app->settings_view != NULL) {
-        scratch_ui_settings_refresh_sync(app->settings_view);
-    }
-
-    free(msg->text);
-    free(msg);
-    return G_SOURCE_REMOVE;
 }
 
 static void on_sync_merged(
@@ -619,42 +667,88 @@ static void on_sync_merged(
 ) {
     (void)archived_conflict_filename;
     scratch_app_t *app = (scratch_app_t *)user_data;
-    assert(app != NULL);
-
-    sync_merge_idle_t *msg = (sync_merge_idle_t *)calloc(1U, sizeof(*msg));
-    if (msg == NULL) {
+    if (app == NULL || app->editor == NULL) {
         return;
     }
-    msg->app = app;
-    msg->had_conflict = had_conflict;
-    if (new_text != NULL && new_len > 0U) {
-        msg->text = (char *)malloc(new_len + 1U);
-        if (msg->text == NULL) {
-            free(msg);
-            return;
-        }
-        memcpy(msg->text, new_text, new_len);
-        msg->text[new_len] = '\0';
-        msg->len = new_len;
-    }
-    g_idle_add(on_sync_merge_main_thread, msg);
-}
-
-static gboolean on_sync_event_main_thread(gpointer user_data) {
-    scratch_app_t *app = (scratch_app_t *)user_data;
     assert(app != NULL);
-    assert(app->sync_pill_btn != NULL);
+    assert(app->editor != NULL);
 
+    scratch_editor_set_text(app->editor, new_text, new_len, false);
+    app->dirty = false;
+    schedule_emacs_inject_if_enabled(app);
+    if (had_conflict) {
+        app->conflict_reviewed = false;
+        if (app->banner != NULL) {
+            adw_banner_set_revealed(ADW_BANNER(app->banner), TRUE);
+        }
+        show_action_toast(
+            app,
+            "Both devices edited the same lines offline — kept newer edit and saved other copy in Archives.",
+            "View Saved Copy",
+            "win.view-archives",
+            6U
+        );
+    } else {
+        show_toast(app, "Synced");
+    }
     refresh_sync_pill(app);
     if (app->settings_view != NULL) {
         scratch_ui_settings_refresh_sync(app->settings_view);
     }
-    return G_SOURCE_REMOVE;
+}
+
+static void announce_newly_paired_peer(scratch_app_t *app, const scratch_sync_status_info_t *st) {
+    assert(app != NULL);
+    assert(st != NULL);
+
+    if (!st->pairing_succeeded) {
+        app->last_pairing_succeeded = false;
+        return;
+    }
+    const bool new_id = (st->last_paired_peer_id[0] != '\0')
+        && (strcmp(app->last_announced_peer_id, st->last_paired_peer_id) != 0);
+    if (app->last_pairing_succeeded && !new_id) {
+        return;
+    }
+
+    app->last_pairing_succeeded = true;
+    (void)snprintf(
+        app->last_announced_peer_id,
+        sizeof(app->last_announced_peer_id),
+        "%s",
+        st->last_paired_peer_id
+    );
+
+    const char *name = (st->last_paired_peer_name[0] != '\0')
+        ? st->last_paired_peer_name
+        : "Device";
+    char msg[224];
+    if (st->last_paired_peer_id[0] != '\0') {
+        (void)snprintf(msg, sizeof(msg), "Paired & synced with %s (%.8s)", name, st->last_paired_peer_id);
+    } else {
+        (void)snprintf(msg, sizeof(msg), "Paired & synced with %s", name);
+    }
+    show_action_toast(app, msg, "Settings", "win.sync-settings", 5U);
 }
 
 static void on_sync_event(void *user_data) {
-    assert(user_data != NULL);
-    g_idle_add(on_sync_event_main_thread, user_data);
+    scratch_app_t *app = (scratch_app_t *)user_data;
+    if (app == NULL || app->sync_pill_btn == NULL) {
+        return;
+    }
+    assert(app != NULL);
+    assert(app->sync_pill_btn != NULL);
+
+    if (app->sync_net != NULL) {
+        scratch_sync_status_info_t st;
+        memset(&st, 0, sizeof(st));
+        scratch_sync_net_get_status(app->sync_net, &st);
+        announce_newly_paired_peer(app, &st);
+    }
+    refresh_sync_pill(app);
+    if (app->settings_view != NULL) {
+        scratch_ui_settings_refresh_sync(app->settings_view);
+    }
 }
 
 /* =========================== Tray, Hotkey & IPC Handlers =========================== */
@@ -717,8 +811,18 @@ static void on_tray_menu(scratch_tray_action_t action, void *user_data) {
 }
 
 static void on_hotkey_fired(const char *activation_token, void *user_data) {
-    (void)activation_token;
-    toggle_window((scratch_app_t *)user_data);
+    scratch_app_t *app = (scratch_app_t *)user_data;
+    assert(app != NULL);
+    assert(app->window != NULL);
+
+    if (gtk_widget_get_visible(app->window) != FALSE) {
+        hide_window(app);
+        return;
+    }
+    if (activation_token != NULL && activation_token[0] != '\0') {
+        gtk_window_set_startup_id(GTK_WINDOW(app->window), activation_token);
+    }
+    show_window(app);
 }
 
 static void ipc_set_text_resp(scratch_ipc_response_t *resp, uint8_t flags, const char *str) {
@@ -795,6 +899,33 @@ static void ipc_handle_append_prepend(
     }
 }
 
+static void ipc_handle_reload_peers(scratch_app_t *app, scratch_ipc_response_t *resp) {
+    assert(app != NULL);
+    assert(resp != NULL);
+
+    if (app->sync_net != NULL && !scratch_sync_net_reload_peers(app->sync_net)) {
+        ipc_set_text_resp(resp, SCRATCH_IPC_FLAG_ERR, "reload peers failed");
+        return;
+    }
+    refresh_sync_pill(app);
+    if (app->settings_view != NULL) {
+        scratch_ui_settings_refresh_sync(app->settings_view);
+    }
+}
+
+static void ipc_handle_pair_start(scratch_app_t *app, scratch_ipc_response_t *resp) {
+    assert(app != NULL);
+    assert(resp != NULL);
+
+    open_settings(app, "sync");
+    if (app->sync_net != NULL && scratch_sync_net_begin_pair_responder(app->sync_net)) {
+        scratch_pairing_info_t pi;
+        memset(&pi, 0, sizeof(pi));
+        scratch_sync_net_get_pairing_info(app->sync_net, &pi);
+        ipc_set_text_resp(resp, SCRATCH_IPC_FLAG_OK, pi.uri);
+    }
+}
+
 static void on_ipc_request(
     scratch_ipc_op_t op,
     uint8_t flags,
@@ -845,16 +976,16 @@ static void on_ipc_request(
             g_application_quit(G_APPLICATION(app->adw_app));
             break;
         case IPC_OP_RELOAD_DISK:
+            if (app->dirty) {
+                flush_pending_save(app, false);
+            }
             reload_buffer_from_disk(app, false);
             break;
         case IPC_OP_PAIR_START:
-            open_settings(app, "sync");
-            if (app->sync_net != NULL && scratch_sync_net_begin_pair_responder(app->sync_net)) {
-                scratch_pairing_info_t pi;
-                memset(&pi, 0, sizeof(pi));
-                scratch_sync_net_get_pairing_info(app->sync_net, &pi);
-                ipc_set_text_resp(resp, SCRATCH_IPC_FLAG_OK, pi.uri);
-            }
+            ipc_handle_pair_start(app, resp);
+            break;
+        case SCRATCH_IPC_OP_RELOAD_PEERS:
+            ipc_handle_reload_peers(app, resp);
             break;
         default:
             ipc_set_text_resp(resp, SCRATCH_IPC_FLAG_ERR, "unknown op");
@@ -927,6 +1058,8 @@ static void on_act_simple(GSimpleAction *action, GVariant *param, gpointer user_
         apply_config_change(app, &next);
     } else if (strcmp(name, "settings") == 0) {
         open_settings(app, NULL);
+    } else if (strcmp(name, "sync-settings") == 0) {
+        open_settings(app, "sync");
     } else if (strcmp(name, "about") == 0) {
         scratch_ui_present_about(GTK_WINDOW(app->window));
     } else if (strcmp(name, "quit") == 0) {
@@ -982,7 +1115,8 @@ static void register_window_actions(scratch_app_t *app) {
     static const char *const SIMPLE_NAMES[] = {
         "archive-now", "view-archives", "copy-all", "paste-append",
         "emacs-inject", "jump-heading", "find", "occur", "toggle-fold",
-        "fold-all", "unfold-all", "toggle-mode", "settings", "about", "quit"
+        "fold-all", "unfold-all", "toggle-mode", "settings", "sync-settings",
+        "about", "quit"
     };
     for (size_t i = 0U; i < (sizeof(SIMPLE_NAMES) / sizeof(SIMPLE_NAMES[0])); ++i) {
         GSimpleAction *act = g_simple_action_new(SIMPLE_NAMES[i], NULL);
@@ -1048,7 +1182,20 @@ static gboolean on_window_key_pressed(
 
 static void on_sync_pill_clicked(GtkButton *btn, gpointer user_data) {
     (void)btn;
-    open_settings((scratch_app_t *)user_data, "sync");
+    scratch_app_t *app = (scratch_app_t *)user_data;
+    assert(app != NULL);
+    assert(app->window != NULL);
+
+    if (app->sync_net != NULL && !app->conflict_reviewed) {
+        scratch_sync_status_info_t st;
+        memset(&st, 0, sizeof(st));
+        scratch_sync_net_get_status(app->sync_net, &st);
+        if (st.state == SCRATCH_SYNC_STATE_CONFLICT) {
+            open_archives(app);
+            return;
+        }
+    }
+    open_settings(app, "sync");
 }
 
 static void on_settings_gear_clicked(GtkButton *btn, gpointer user_data) {
@@ -1134,8 +1281,20 @@ static void start_subsystems(scratch_app_t *app) {
     app->tray = scratch_tray_create(NULL, app->cfg.window_mode, on_tray_activate, on_tray_menu, app);
     app->hotkey = scratch_hotkey_create(NULL, &app->cfg, on_hotkey_fired, app);
 
-    if (scratch_ipc_server_start(app->paths.control_sock, on_ipc_request, app, &app->ipc) == SCRATCH_IPC_OK) {
-        (void)scratch_ipc_server_attach_glib(app->ipc, NULL);
+    const scratch_ipc_status_t ipc_rc = scratch_ipc_server_start(
+        app->paths.control_sock, on_ipc_request, app, &app->ipc
+    );
+    if (ipc_rc == SCRATCH_IPC_OK) {
+        if (scratch_ipc_server_attach_glib(app->ipc, NULL) != SCRATCH_IPC_OK) {
+            (void)fprintf(stderr, "scratch: failed to attach IPC server to main loop\n");
+        }
+    } else {
+        (void)fprintf(
+            stderr,
+            "scratch: failed to start IPC server at %s (status %d)\n",
+            app->paths.control_sock,
+            (int)ipc_rc
+        );
     }
 
     app->sync_net = scratch_sync_net_create(&app->paths, &app->cfg, on_sync_merged, on_sync_event, app);
@@ -1145,17 +1304,9 @@ static void start_subsystems(scratch_app_t *app) {
     refresh_sync_pill(app);
 }
 
-static void build_main_window(scratch_app_t *app, GApplication *gapp) {
+static void attach_theme_observers(scratch_app_t *app) {
     assert(app != NULL);
-    assert(gapp != NULL);
-
-    app->window = adw_application_window_new(GTK_APPLICATION(gapp));
-    gtk_window_set_title(GTK_WINDOW(app->window), "*scratch*");
-    gtk_widget_add_css_class(app->window, "scratch-window");
-    g_signal_connect(app->window, "close-request", G_CALLBACK(on_window_close_request), app);
-
-    scratch_window_platform_init(&app->platform);
-    (void)scratch_window_platform_configure(&app->platform, GTK_WINDOW(app->window), &app->cfg);
+    assert(app->window != NULL);
 
     app->css_provider = gtk_css_provider_new();
     GdkDisplay *disp = gtk_widget_get_display(app->window);
@@ -1175,12 +1326,29 @@ static void build_main_window(scratch_app_t *app, GApplication *gapp) {
             );
         }
     }
-
-    AdwStyleManager *sm = adw_application_get_style_manager(app->adw_app);
-    if (sm != NULL) {
-        g_signal_connect(sm, "notify::dark", G_CALLBACK(on_style_manager_changed), app);
-        g_signal_connect(sm, "notify::high-contrast", G_CALLBACK(on_style_manager_changed), app);
+    app->style_manager = adw_application_get_style_manager(app->adw_app);
+    if (app->style_manager != NULL) {
+        app->dark_notify_id = g_signal_connect(
+            app->style_manager, "notify::dark", G_CALLBACK(on_style_manager_changed), app
+        );
+        app->hc_notify_id = g_signal_connect(
+            app->style_manager, "notify::high-contrast", G_CALLBACK(on_style_manager_changed), app
+        );
     }
+}
+
+static void build_main_window(scratch_app_t *app, GApplication *gapp) {
+    assert(app != NULL);
+    assert(gapp != NULL);
+
+    app->window = adw_application_window_new(GTK_APPLICATION(gapp));
+    gtk_window_set_title(GTK_WINDOW(app->window), "*scratch*");
+    gtk_widget_add_css_class(app->window, "scratch-window");
+    g_signal_connect(app->window, "close-request", G_CALLBACK(on_window_close_request), app);
+
+    scratch_window_platform_init(&app->platform);
+    (void)scratch_window_platform_configure(&app->platform, GTK_WINDOW(app->window), &app->cfg);
+    attach_theme_observers(app);
     apply_theme_live(app);
 
     app->editor = scratch_editor_new(&app->cfg, &app->palette, on_editor_changed, app);
@@ -1189,8 +1357,10 @@ static void build_main_window(scratch_app_t *app, GApplication *gapp) {
     GtkWidget *tv = adw_toolbar_view_new();
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), build_header_bar(app));
 
-    app->banner = adw_banner_new("Sync conflict archived — view snapshot");
-    adw_banner_set_button_label(ADW_BANNER(app->banner), "View");
+    app->banner = adw_banner_new(
+        "Both devices edited the same lines offline — kept newer edit and saved other copy in Archives."
+    );
+    adw_banner_set_button_label(ADW_BANNER(app->banner), "View Saved Copy");
     adw_banner_set_revealed(ADW_BANNER(app->banner), FALSE);
     g_signal_connect(app->banner, "button-clicked", G_CALLBACK(on_conflict_banner_clicked), app);
     adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), app->banner);
@@ -1237,7 +1407,7 @@ static void on_app_activate(GApplication *gapp, gpointer user_data) {
     app->sigint_id = g_unix_signal_add(SIGINT, on_unix_signal, app);
     app->sigterm_id = g_unix_signal_add(SIGTERM, on_unix_signal, app);
 
-    if (!app->opts.start_hidden && !app->cfg.window_start_hidden) {
+    if (!app->opts.start_hidden) {
         show_window(app);
     }
     if (app->opts.open_pair_dialog) {
@@ -1247,25 +1417,31 @@ static void on_app_activate(GApplication *gapp, gpointer user_data) {
     }
 }
 
-static void on_app_shutdown(GApplication *gapp, gpointer user_data) {
-    scratch_app_t *app = (scratch_app_t *)user_data;
+static void disconnect_theme_signals(scratch_app_t *app) {
     assert(app != NULL);
-    assert(gapp != NULL);
+    assert(sizeof(*app) > 0U);
 
-    if (app->editor != NULL) {
-        flush_pending_save(app, false);
+    if (app->style_manager != NULL) {
+        if (app->dark_notify_id != 0UL) {
+            g_signal_handler_disconnect(app->style_manager, app->dark_notify_id);
+            app->dark_notify_id = 0UL;
+        }
+        if (app->hc_notify_id != 0UL) {
+            g_signal_handler_disconnect(app->style_manager, app->hc_notify_id);
+            app->hc_notify_id = 0UL;
+        }
+        app->style_manager = NULL;
     }
-    if (app->window != NULL) {
-        persist_window_geometry(app);
+    if (app->gtk_settings != NULL && app->anim_notify_id != 0UL) {
+        g_signal_handler_disconnect(app->gtk_settings, app->anim_notify_id);
+        app->anim_notify_id = 0UL;
+        app->gtk_settings = NULL;
     }
-    if (app->sigint_id != 0U) {
-        g_source_remove(app->sigint_id);
-        app->sigint_id = 0U;
-    }
-    if (app->sigterm_id != 0U) {
-        g_source_remove(app->sigterm_id);
-        app->sigterm_id = 0U;
-    }
+}
+
+static void destroy_subsystems(scratch_app_t *app) {
+    assert(app != NULL);
+    assert(app->window == NULL);
 
     scratch_emacs_injector_destroy(app->emacs_injector);
     app->emacs_injector = NULL;
@@ -1285,19 +1461,126 @@ static void on_app_shutdown(GApplication *gapp, gpointer user_data) {
         g_object_unref(app->format_action);
         app->format_action = NULL;
     }
-    if (app->gtk_settings != NULL && app->anim_notify_id != 0UL) {
-        g_signal_handler_disconnect(app->gtk_settings, app->anim_notify_id);
-        app->anim_notify_id = 0UL;
-        app->gtk_settings = NULL;
-    }
     if (app->css_provider != NULL) {
         g_object_unref(app->css_provider);
         app->css_provider = NULL;
     }
+    if (app->daemon_lock_fd >= 0) {
+        (void)close(app->daemon_lock_fd);
+        app->daemon_lock_fd = -1;
+    }
+}
+
+static void on_app_shutdown(GApplication *gapp, gpointer user_data) {
+    scratch_app_t *app = (scratch_app_t *)user_data;
+    assert(app != NULL);
+    assert(gapp != NULL);
+
+    if (app->editor != NULL) {
+        flush_pending_save(app, false);
+    }
+    if (app->window != NULL) {
+        persist_window_geometry(app);
+    }
+    if (app->clipboard_cancellable != NULL) {
+        g_cancellable_cancel(app->clipboard_cancellable);
+        g_object_unref(app->clipboard_cancellable);
+        app->clipboard_cancellable = NULL;
+    }
+    if (app->settings_view != NULL) {
+        scratch_ui_settings_force_close(app->settings_view);
+        app->settings_view = NULL;
+    }
+    disconnect_theme_signals(app);
+
+    if (app->sigint_id != 0U) {
+        g_source_remove(app->sigint_id);
+        app->sigint_id = 0U;
+    }
+    if (app->sigterm_id != 0U) {
+        g_source_remove(app->sigterm_id);
+        app->sigterm_id = 0U;
+    }
+
+    if (app->window != NULL) {
+        gtk_window_destroy(GTK_WINDOW(app->window));
+        app->window = NULL;
+    }
+    destroy_subsystems(app);
+
     if (app->app_held) {
         g_application_release(gapp);
         app->app_held = false;
     }
+}
+
+static void ui_ignore_sigpipe(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    assert(SIGPIPE > 0);
+    assert(sa.sa_handler == SIG_IGN);
+    (void)sigaction(SIGPIPE, &sa, NULL);
+}
+
+static bool forward_to_existing_daemon(
+    const scratch_xdg_paths_t *paths,
+    const scratch_ui_launch_opts_t *opts
+) {
+    assert(paths != NULL);
+    assert(paths->control_sock[0] != '\0');
+
+    if (opts != NULL && opts->daemon_mode) {
+        return true;
+    }
+    const scratch_ipc_op_t op = (opts != NULL && opts->prefer_show) ? IPC_OP_SHOW : IPC_OP_TOGGLE;
+    for (size_t attempt = 0U; attempt < SCRATCH_LOCK_IPC_RETRIES; ++attempt) {
+        scratch_ipc_response_t resp;
+        memset(&resp, 0, sizeof(resp));
+        const scratch_ipc_status_t rc = scratch_ipc_send(paths->control_sock, op, 0U, NULL, 0U, &resp);
+        if (rc == SCRATCH_IPC_OK) {
+            const bool ok = (resp.flags & SCRATCH_IPC_FLAG_ERR) == 0U;
+            scratch_ipc_response_free(&resp);
+            return ok;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+        (void)nanosleep(&ts, NULL);
+    }
+    return false;
+}
+
+static int acquire_daemon_lock(
+    const scratch_xdg_paths_t *paths,
+    const scratch_ui_launch_opts_t *opts,
+    int *out_lock_fd
+) {
+    assert(paths != NULL);
+    assert(out_lock_fd != NULL);
+    *out_lock_fd = -1;
+
+    char lock_path[SCRATCH_PATH_MAX];
+    const int n = snprintf(lock_path, sizeof(lock_path), "%s/daemon.lock", paths->runtime_dir);
+    if (n <= 0 || (size_t)n >= sizeof(lock_path)) {
+        (void)fputs("scratch: runtime directory path too long for daemon.lock\n", stderr);
+        return -1;
+    }
+
+    const int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        (void)fprintf(stderr, "scratch: failed to open %s: %s\n", lock_path, strerror(errno));
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int saved_err = errno;
+        (void)close(fd);
+        if (saved_err == EWOULDBLOCK || saved_err == EAGAIN) {
+            return forward_to_existing_daemon(paths, opts) ? 1 : -1;
+        }
+        (void)fprintf(stderr, "scratch: failed to lock %s: %s\n", lock_path, strerror(saved_err));
+        return -1;
+    }
+    *out_lock_fd = fd;
+    return 0;
 }
 
 int scratch_ui_run(
@@ -1311,11 +1594,24 @@ int scratch_ui_run(
     assert(paths != NULL);
     assert(cfg != NULL);
 
-    scratch_app_t *app = (scratch_app_t *)calloc(1U, sizeof(*app));
-    if (app == NULL) {
+    ui_ignore_sigpipe();
+
+    int lock_fd = -1;
+    const int lock_res = acquire_daemon_lock(paths, opts, &lock_fd);
+    if (lock_res > 0) {
+        return 0;
+    }
+    if (lock_res < 0) {
         return 1;
     }
 
+    scratch_app_t *app = (scratch_app_t *)calloc(1U, sizeof(*app));
+    if (app == NULL) {
+        (void)close(lock_fd);
+        return 1;
+    }
+
+    app->daemon_lock_fd = lock_fd;
     app->paths = *paths;
     app->cfg = *cfg;
     if (opts != NULL) {
@@ -1336,6 +1632,10 @@ int scratch_ui_run(
 
     const int rc = g_application_run(G_APPLICATION(app->adw_app), 0, NULL);
     g_object_unref(app->adw_app);
+    if (app->daemon_lock_fd >= 0) {
+        (void)close(app->daemon_lock_fd);
+        app->daemon_lock_fd = -1;
+    }
     free(app);
     return rc;
 }

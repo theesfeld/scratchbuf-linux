@@ -10,11 +10,15 @@
 
 #include "cli.h"
 #include "config.h"
+#include "ipc.h"
+#include "peer_store.h"
 #include "storage.h"
+#include "themes.h"
 #include "xdg.h"
 
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +145,36 @@ static void test_cli_parse_flags(void) {
     assert(opts.daemon);
 }
 
+static void test_cli_parse_pair_pin(void) {
+    scratch_cli_opts_t opts;
+    char err[256];
+    err[0] = '\0';
+    assert(err[0] == '\0');
+
+    char *argv_pin_host[] = { "scratch", "pair", "--pin" };
+    CHECK(scratch_cli_parse(3, argv_pin_host, &opts, err, sizeof(err)));
+    CHECK(opts.cmd == SCRATCH_CMD_PAIR);
+    CHECK(opts.peer_id != NULL && opts.peer_id[0] == '\0');
+    CHECK(opts.peer_endpoint == NULL);
+
+    char *argv_pin_conn[] = {
+        "scratch", "pair", "--connect", "192.168.1.5:41820", "--pin", "482917"
+    };
+    CHECK(scratch_cli_parse(6, argv_pin_conn, &opts, err, sizeof(err)));
+    CHECK(opts.cmd == SCRATCH_CMD_PAIR);
+    CHECK(opts.peer_endpoint != NULL && strcmp(opts.peer_endpoint, "192.168.1.5:41820") == 0);
+    CHECK(opts.peer_id != NULL && strcmp(opts.peer_id, "482917") == 0);
+
+    char *argv_pin_eq[] = {
+        "scratch", "pair", "--connect=100.64.0.2:41820", "--pin=482 917"
+    };
+    CHECK(scratch_cli_parse(4, argv_pin_eq, &opts, err, sizeof(err)));
+    CHECK(opts.cmd == SCRATCH_CMD_PAIR);
+    CHECK(opts.peer_endpoint != NULL && strcmp(opts.peer_endpoint, "100.64.0.2:41820") == 0);
+    CHECK(opts.peer_id != NULL && strcmp(opts.peer_id, "482 917") == 0);
+    assert(opts.cmd == SCRATCH_CMD_PAIR);
+}
+
 static void test_cli_parse_subcommands(void) {
     scratch_cli_opts_t opts;
     char err[256];
@@ -202,6 +236,27 @@ static void test_cli_parse_error_cases(void) {
 
     char *argv_orphan_rm[] = { "scratch", "--remove", "abcd" };
     CHECK(!scratch_cli_parse(3, argv_orphan_rm, &opts, err, sizeof(err)));
+
+    char *argv_conn_no_pin[] = { "scratch", "pair", "--connect", "192.168.1.5:41820" };
+    CHECK(!scratch_cli_parse(4, argv_conn_no_pin, &opts, err, sizeof(err)));
+
+    char *argv_conn_empty_pin[] = { "scratch", "pair", "--connect", "192.168.1.5:41820", "--pin" };
+    CHECK(!scratch_cli_parse(5, argv_conn_empty_pin, &opts, err, sizeof(err)));
+
+    char *argv_bad_pin_len[] = { "scratch", "pair", "--connect", "192.168.1.5:41820", "--pin", "12345" };
+    CHECK(!scratch_cli_parse(6, argv_bad_pin_len, &opts, err, sizeof(err)));
+
+    char *argv_bad_pin_alpha[] = { "scratch", "pair", "--connect", "192.168.1.5:41820", "--pin", "12ab56" };
+    CHECK(!scratch_cli_parse(6, argv_bad_pin_alpha, &opts, err, sizeof(err)));
+
+    char *argv_pin_code_no_conn[] = { "scratch", "pair", "--pin", "482917" };
+    CHECK(!scratch_cli_parse(4, argv_pin_code_no_conn, &opts, err, sizeof(err)));
+
+    char *argv_pin_wrong_cmd[] = { "scratch", "status", "--pin" };
+    CHECK(!scratch_cli_parse(3, argv_pin_wrong_cmd, &opts, err, sizeof(err)));
+
+    char *argv_pin_and_uri[] = { "scratch", "pair", "--pin", "scratchsync://pair/v1?x=1" };
+    CHECK(!scratch_cli_parse(4, argv_pin_and_uri, &opts, err, sizeof(err)));
     assert(err[0] != '\0');
 }
 
@@ -248,7 +303,7 @@ static void test_cli_execute_basic(const char *root, const scratch_xdg_paths_t *
     char *av_ver[] = { "scratch", "-V" };
     CHECK(scratch_cli_parse(2, av_ver, &opts, err, sizeof(err)));
     CHECK(run_execute_capture_stdout(root, &opts, NULL, NULL, out, sizeof(out), &out_len) == 0);
-    CHECK(strcmp(out, "scratch 1.1.1 (MITNC-1.0)\n") == 0);
+    CHECK(strcmp(out, "scratch 1.2.0 (MITNC-1.0)\n") == 0);
 
     char *av_init[] = { "scratch", "--init-config" };
     CHECK(scratch_cli_parse(2, av_init, &opts, err, sizeof(err)));
@@ -317,11 +372,107 @@ static void test_cli_execute_buffer_and_sync(
     char *av_status_json[] = { "scratch", "status", "--json" };
     CHECK(scratch_cli_parse(3, av_status_json, &opts, err, sizeof(err)));
     CHECK(run_execute_capture_stdout(root, &opts, paths, cfg, out, sizeof(out), &out_len) == 0);
-    CHECK(strstr(out, "\"version\":\"1.1.1\"") != NULL);
+    CHECK(strstr(out, "\"version\":\"1.2.0\"") != NULL);
     CHECK(strstr(out, "\"daemon_running\":false") != NULL);
     CHECK(strstr(out, "\"peer_count\":0") != NULL);
     CHECK(strstr(out, "\"format_mode\":\"markdown\"") != NULL);
     CHECK(strstr(out, "\"emacs_inject_scratch\":false") != NULL);
+}
+
+typedef struct {
+    scratch_ipc_server_t *srv;
+    scratch_ipc_op_t last_op;
+    size_t handled;
+    bool stop;
+} test_ipc_poll_ctx_t;
+
+static void test_ipc_capture_handler(
+    scratch_ipc_op_t op,
+    uint8_t flags,
+    const uint8_t *payload,
+    size_t payload_len,
+    scratch_ipc_response_t *resp,
+    void *user_data
+) {
+    (void)flags;
+    (void)payload;
+    (void)payload_len;
+    test_ipc_poll_ctx_t *ctx = (test_ipc_poll_ctx_t *)user_data;
+    assert(ctx != NULL);
+    assert(resp != NULL);
+
+    ctx->last_op = op;
+    ctx->handled++;
+    resp->op = op;
+    resp->flags = SCRATCH_IPC_FLAG_OK;
+}
+
+static void *test_ipc_poll_thread(void *arg) {
+    test_ipc_poll_ctx_t *ctx = (test_ipc_poll_ctx_t *)arg;
+    assert(ctx != NULL);
+    assert(ctx->srv != NULL);
+
+    for (size_t i = 0U; i < 100U && !ctx->stop; ++i) {
+        (void)scratch_ipc_server_poll_once(ctx->srv, 20);
+    }
+    return NULL;
+}
+
+static void test_cli_peers_reload_ipc_and_theme_css(
+    const char *root,
+    const scratch_xdg_paths_t *paths,
+    const scratch_config_t *cfg
+) {
+    assert(root != NULL && paths != NULL && cfg != NULL);
+    assert(paths->control_sock[0] != '\0');
+
+    scratch_palette_t pal;
+    scratch_theme_resolve(SCRATCH_THEME_TOKYO_NIGHT, false, true, false, &pal);
+    char css[SCRATCH_THEME_CSS_MAX];
+    CHECK(scratch_theme_build_css(&pal, "Intel One Mono", 14, true, css, sizeof(css)) > 0);
+    CHECK(scratch_theme_build_css(&pal, "Bad\\Font", 14, true, css, sizeof(css)) < 0);
+    CHECK(scratch_theme_build_css(&pal, "Bad;Font", 14, true, css, sizeof(css)) < 0);
+
+    scratch_peer_store_t *store = (scratch_peer_store_t *)calloc(1U, sizeof(*store));
+    CHECK(store != NULL);
+    CHECK(scratch_peer_store_load(paths, store) == SCRATCH_PEER_OK);
+    scratch_peer_record_t peer;
+    memset(&peer, 0, sizeof(peer));
+    (void)snprintf(peer.peer_id, sizeof(peer.peer_id), "%s", "0123456789abcdef0123456789abcdef");
+    (void)snprintf(peer.name, sizeof(peer.name), "%s", "TestPeer");
+    peer.pub_key[0] = 0x11U;
+    peer.session_psk[0] = 0x22U;
+    CHECK(scratch_peer_store_upsert_peer(store, &peer) == SCRATCH_PEER_OK);
+    scratch_peer_store_zeroize(store);
+    free(store);
+
+    test_ipc_poll_ctx_t ipc_ctx;
+    memset(&ipc_ctx, 0, sizeof(ipc_ctx));
+    CHECK(scratch_ipc_server_start(paths->control_sock, test_ipc_capture_handler, &ipc_ctx, &ipc_ctx.srv)
+          == SCRATCH_IPC_OK);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, test_ipc_poll_thread, &ipc_ctx) == 0);
+
+    char out[TEST_CAPTURE_MAX];
+    size_t out_len = 0U;
+    scratch_cli_opts_t opts;
+    char err[256];
+
+    char *av_ep[] = { "scratch", "peers", "--add-endpoint", "0123456789abcdef0123456789abcdef", "100.64.0.9:41820" };
+    CHECK(scratch_cli_parse(5, av_ep, &opts, err, sizeof(err)));
+    CHECK(run_execute_capture_stdout(root, &opts, paths, cfg, out, sizeof(out), &out_len) == 0);
+    CHECK(ipc_ctx.handled == 1U);
+    CHECK(ipc_ctx.last_op == SCRATCH_IPC_OP_RELOAD_PEERS);
+
+    char *av_rm[] = { "scratch", "peers", "--remove", "0123456789abcdef0123456789abcdef" };
+    CHECK(scratch_cli_parse(4, av_rm, &opts, err, sizeof(err)));
+    CHECK(run_execute_capture_stdout(root, &opts, paths, cfg, out, sizeof(out), &out_len) == 0);
+    CHECK(ipc_ctx.handled == 2U);
+    CHECK(ipc_ctx.last_op == SCRATCH_IPC_OP_RELOAD_PEERS);
+
+    ipc_ctx.stop = true;
+    CHECK(pthread_join(th, NULL) == 0);
+    scratch_ipc_server_stop(ipc_ctx.srv);
 }
 
 int main(void) {
@@ -349,11 +500,13 @@ int main(void) {
     scratch_config_init_defaults(&cfg);
 
     test_cli_parse_flags();
+    test_cli_parse_pair_pin();
     test_cli_parse_subcommands();
     test_cli_parse_error_cases();
     test_cli_color_policy();
     test_cli_execute_basic(root, &paths);
     test_cli_execute_buffer_and_sync(root, &paths, &cfg);
+    test_cli_peers_reload_ipc_and_theme_css(root, &paths, &cfg);
 
     (void)fputs("PASS: test_cli\n", stdout);
     return 0;

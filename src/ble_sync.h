@@ -39,6 +39,16 @@ typedef void (*scratch_ble_stream_cb)(
     void *user_data
 );
 
+/** Extended callback invoked with remote Bluetooth address metadata. */
+typedef void (*scratch_ble_stream_addr_cb)(
+    int stream_fd,
+    bool is_initiator,
+    const char *remote_addr,
+    const char *remote_addr_type,
+    uint16_t remote_psm,
+    void *user_data
+);
+
 /** Opaque BlueZ BLE L2CAP CoC transport handle. */
 typedef struct scratch_ble_sync scratch_ble_sync_t;
 
@@ -50,6 +60,40 @@ scratch_ble_sync_t *scratch_ble_sync_create(
     const char *local_peer_id,
     scratch_ble_stream_cb stream_cb,
     void *user_data
+);
+
+/**
+ * Register an optional extended callback receiving remote Bluetooth address,
+ * address type (`"public"`/`"random"`), and PSM alongside the stream-bridged fd.
+ */
+void scratch_ble_sync_set_addr_callback(
+    scratch_ble_sync_t *ble,
+    scratch_ble_stream_addr_cb addr_cb
+);
+
+/**
+ * Dial a specific remote BLE device's L2CAP CoC PSM and return a stream-bridged
+ * `AF_UNIX` `SOCK_STREAM` fd (or -1 on error/timeout).
+ */
+int scratch_ble_sync_dial_device(
+    scratch_ble_sync_t *ble,
+    const char *remote_addr,
+    const char *remote_addr_type,
+    uint16_t remote_psm
+);
+
+/**
+ * Wrap an already-connected `SOCK_SEQPACKET` fd with a bidirectional
+ * `AF_UNIX` `SOCK_STREAM` MTU-fragmenting pump thread owned by `ble`.
+ * Passing 0 for `snd_mtu_override`/`rcv_mtu_override` queries `BT_SNDMTU`/`BT_RCVMTU`
+ * with a 672B fallback clamped to `[256, 65535]`.
+ * On success, takes ownership of `seqpacket_fd` and returns the stream fd >= 0.
+ */
+int scratch_ble_sync_bridge_seqpacket(
+    scratch_ble_sync_t *ble,
+    int seqpacket_fd,
+    uint16_t snd_mtu_override,
+    uint16_t rcv_mtu_override
 );
 
 /**

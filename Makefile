@@ -46,6 +46,7 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/net.theesfeld.scratchbuf.svg
 	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/symbolic/apps/net.theesfeld.scratchbuf-symbolic.svg
 	rm -f $(DESTDIR)$(PREFIX)/lib/systemd/user/scratchbuf.service
+	rm -f $(DESTDIR)$(PREFIX)/share/systemd/user/scratchbuf.service
 	rm -rf $(DESTDIR)$(PREFIX)/share/scratchbuf
 	rm -rf $(DESTDIR)$(PREFIX)/share/doc/scratchbuf
 
